@@ -19,7 +19,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
       -o /out/jellyfin-mcp .
 
 # ---------- runtime stage ----------
-FROM alpine:3.24
+FROM alpine:3.25
 
 # ca-certificates: required for HTTPS connections to your Jellyfin server.
 # tzdata: lets TZ set the time zone the server gives "today" and reads dates in.
