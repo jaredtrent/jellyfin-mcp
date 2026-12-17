@@ -3,14 +3,17 @@ package jellyfin
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +28,9 @@ type JellyfinClient struct {
 	// configuredUser is JELLYFIN_USER_ID as given: a user ID or a username.
 	configuredUser string
 
-	mu     sync.Mutex
-	userID string // resolved user ID; empty until the first successful resolution
+	mu       sync.Mutex
+	userID   string // resolved user ID; empty until the first successful resolution
+	userName string // resolved display name for userID when available
 
 	versionMu      sync.Mutex
 	version        ServerVersion
@@ -34,6 +38,11 @@ type JellyfinClient struct {
 }
 
 func (c *JellyfinClient) BaseURL() string { return c.baseURL }
+
+// IsCallerToken reports whether token matches the API key or access token configured on c.
+func (c *JellyfinClient) IsCallerToken(token string) bool {
+	return token != "" && c.apiKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(c.apiKey)) == 1
+}
 
 // NewJellyfinClient creates a client from environment variables.
 // Exits if JELLYFIN_API_KEY is not set.
@@ -89,19 +98,29 @@ func (c *JellyfinClient) send(ctx context.Context, method, endpoint string, para
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	httpClient := c.httpClient
+	if endpoint == "/Backup/Create" && httpClient != nil && httpClient.Timeout > 0 && httpClient.Timeout < 15*time.Minute {
+		copied := *httpClient
+		copied.Timeout = 15 * time.Minute
+		httpClient = &copied
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, noResponseError{err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{StatusCode: resp.StatusCode, Body: Truncate(string(respBody), ErrorBodyMaxLen)}
+	}
+
+	if int64(len(respBody)) > MaxResponseBodyBytes {
+		return nil, fmt.Errorf("response body exceeds %d MiB limit (%d bytes)", MaxResponseBodyBytes/BytesPerMiB, MaxResponseBodyBytes)
 	}
 
 	return respBody, nil
@@ -117,6 +136,9 @@ type APIError struct {
 func (e *APIError) Error() string {
 	if e.StatusCode == http.StatusUnauthorized {
 		return fmt.Sprintf("API error 401 (Jellyfin rejected the API key; check JELLYFIN_API_KEY): %s", e.Body)
+	}
+	if e.StatusCode == http.StatusForbidden {
+		return fmt.Sprintf("API error 403 (forbidden; this action requires an administrator API key or elevated account permissions): %s", e.Body)
 	}
 	return fmt.Sprintf("API error %d: %s", e.StatusCode, e.Body)
 }
@@ -141,6 +163,58 @@ func OutcomeUnknown(err error) bool {
 		return apiErr.StatusCode == http.StatusBadGateway || apiErr.StatusCode == http.StatusGatewayTimeout
 	}
 	return errors.As(err, new(noResponseError))
+}
+
+// APIStatusOf extracts an HTTP status code from err when err wraps *APIError
+// or carries a formatted "API error NNN" / " NNN:" status marker, returning 0
+// when err is nil or carries no HTTP status code.
+func APIStatusOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+	msg := err.Error()
+	if idx := strings.Index(msg, "API error "); idx >= 0 && len(msg) >= idx+13 {
+		if code, convErr := strconv.Atoi(msg[idx+10 : idx+13]); convErr == nil && code >= 100 && code <= 599 {
+			return code
+		}
+	}
+	switch {
+	case strings.Contains(msg, " 400:"):
+		return http.StatusBadRequest
+	case strings.Contains(msg, " 401:"):
+		return http.StatusUnauthorized
+	case strings.Contains(msg, " 403:"):
+		return http.StatusForbidden
+	case strings.Contains(msg, " 404:"):
+		return http.StatusNotFound
+	default:
+		return 0
+	}
+}
+
+// HasHTTPStatus reports whether err represents an HTTP response whose status
+// code matches any of codes.
+func HasHTTPStatus(err error, codes ...int) bool {
+	status := APIStatusOf(err)
+	return status != 0 && slices.Contains(codes, status)
+}
+
+// IsServerOrTransportError reports whether err is a transport/connection failure
+// (no HTTP response received) or an HTTP 5xx server error.
+func IsServerOrTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= http.StatusInternalServerError
+	}
+	var netErr net.Error
+	return errors.As(err, new(noResponseError)) || errors.As(err, &netErr)
 }
 
 // DoRequest sends a request whose body, when present, is encoded as JSON.
@@ -218,6 +292,19 @@ func (c *JellyfinClient) PostRaw(ctx context.Context, endpoint string, params ur
 	return err
 }
 
+// PostRawJSON performs a streamed POST request and JSON-decodes any non-empty
+// 2xx response body into dest (used by endpoints such as POST /Audio/{id}/Lyrics).
+func (c *JellyfinClient) PostRawJSON(ctx context.Context, endpoint string, params url.Values, body io.Reader, size int64, contentType string, dest any) error {
+	respBody, err := c.send(ctx, http.MethodPost, endpoint, params, body, size, contentType)
+	if err != nil {
+		return err
+	}
+	if dest != nil && len(respBody) > 0 {
+		return json.Unmarshal(respBody, dest)
+	}
+	return nil
+}
+
 func (c *JellyfinClient) Del(ctx context.Context, endpoint string, params url.Values) error {
 	_, err := c.DoRequest(ctx, "DELETE", endpoint, params, nil)
 	return err
@@ -229,22 +316,10 @@ func FetchAllPages(ctx context.Context, client Client, endpoint string, params u
 	return FetchAllPagesUntil(ctx, client, endpoint, params, maxItems, nil)
 }
 
-// FetchAllPagesUntil pages through a Jellyfin list endpoint (any endpoint that
-// returns {"Items": [...], "TotalRecordCount": N}) and collects items in the
-// server's order, up to maxItems (DefaultMaxItems when maxItems is not
-// positive). The pager sets Limit and StartIndex in params, so the caller's
-// map is modified and must be non-nil.
-//
-// When stop is non-nil it is called on each item in order. The first item for
-// which it returns true is excluded along with every item after it, and no
-// further page is requested, so stop suits a list sorted on the field it tests.
-//
-// The returned total is the server's TotalRecordCount for the whole query. It
-// counts items past maxItems and past the stop point, so a caller that stops
-// early should count the returned items instead.
-//
-// An error on any page is returned without items, because a list missing its
-// later pages cannot be told apart from a complete one.
+// FetchAllPagesUntil pages through a Jellyfin list endpoint (setting Limit and
+// StartIndex on non-nil params) up to maxItems, defaulting to DefaultMaxItems.
+// When stop returns true for an item, that item and later pages are omitted.
+// It returns the collected items and the server's unfiltered TotalRecordCount.
 func FetchAllPagesUntil(ctx context.Context, client Client, endpoint string, params url.Values, maxItems int, stop func(item map[string]any) bool) ([]any, int, error) {
 	if maxItems <= 0 {
 		maxItems = DefaultMaxItems
@@ -323,15 +398,9 @@ func EachPage(ctx context.Context, client Client, endpoint string, params url.Va
 	}
 }
 
-// GetUserID returns the ID of the user that user-scoped calls act as. It is
-// resolved on first use and cached; a failed resolution is not cached, so the
-// next call retries.
-//
-// An explicit JELLYFIN_USER_ID always wins. It may be a user ID, with or
-// without dashes, or a username, matched case-insensitively; a value that
-// matches no user is an error rather than a silent fallback. Without it, a
-// user token resolves to its own user through /Users/Me. An API key carries no
-// user, so the first administrator is chosen, and failing that the first user.
+// GetUserID resolves and caches the user ID for user-scoped requests. It uses
+// JELLYFIN_USER_ID (by ID or username) when set, /Users/Me for user tokens, or
+// the first administrator (falling back to the first user) for API keys.
 func (c *JellyfinClient) GetUserID(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -339,29 +408,58 @@ func (c *JellyfinClient) GetUserID(ctx context.Context) (string, error) {
 		return c.userID, nil
 	}
 
-	id, err := c.resolveUserID(ctx)
+	id, name, err := c.resolveUserID(ctx)
 	if err != nil {
 		return "", err
 	}
 	c.userID = id
+	c.userName = name
 	return id, nil
 }
 
-func (c *JellyfinClient) resolveUserID(ctx context.Context) (string, error) {
+// CachedUserName returns the display name recorded when GetUserID resolved the
+// active account, or "" if no display name has been cached yet.
+func (c *JellyfinClient) CachedUserName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.userName
+}
+
+// CallerDisplayName returns the client's cached display name when one has been
+// resolved, or "" when no display name is known (unlike CallerUserName, it does
+// not fall back to a raw user ID).
+func CallerDisplayName(client Client) string {
+	if client == nil {
+		return ""
+	}
+	return strings.TrimSpace(client.CachedUserName())
+}
+
+// CallerUserName returns the client's cached display name when available, or
+// fallbackID otherwise, without making any network requests.
+func CallerUserName(client Client, fallbackID string) string {
+	if name := CallerDisplayName(client); name != "" {
+		return name
+	}
+	return fallbackID
+}
+
+func (c *JellyfinClient) resolveUserID(ctx context.Context) (string, string, error) {
 	if c.configuredUser == "" {
 		// /Users/Me fails for API keys, which have no user; that is expected.
 		var me map[string]any
 		if err := c.Get(ctx, "/Users/Me", nil, &me); err == nil {
 			if id := GetString(me, "Id"); id != "" {
-				log.Printf("acting as the token's user %q (%s)", GetString(me, "Name"), id)
-				return id, nil
+				name := GetString(me, "Name")
+				log.Printf("acting as the token's user %q (%s)", name, id)
+				return id, name, nil
 			}
 		}
 	}
 
 	var users []map[string]any
 	if err := c.Get(ctx, "/Users", nil, &users); err != nil {
-		return "", fmt.Errorf("fetching users: %w", err)
+		return "", "", fmt.Errorf("fetching users: %w", err)
 	}
 
 	if c.configuredUser != "" {
@@ -377,32 +475,34 @@ func (c *JellyfinClient) resolveUserID(ctx context.Context) (string, error) {
 			first = u
 		}
 		if GetBool(ToMap(u["Policy"]), "IsAdministrator") {
-			log.Printf("acting as administrator %q (%s); set JELLYFIN_USER_ID to choose another user", GetString(u, "Name"), GetString(u, "Id"))
-			return GetString(u, "Id"), nil
+			name := GetString(u, "Name")
+			log.Printf("acting as administrator %q (%s); set JELLYFIN_USER_ID to choose another user", name, GetString(u, "Id"))
+			return GetString(u, "Id"), name, nil
 		}
 	}
 	if first == nil {
-		return "", fmt.Errorf("no users found on the Jellyfin server")
+		return "", "", fmt.Errorf("no users found on the Jellyfin server")
 	}
-	log.Printf("WARNING: no administrator found; acting as %q (%s). Set JELLYFIN_USER_ID to choose a user.", GetString(first, "Name"), GetString(first, "Id"))
-	return GetString(first, "Id"), nil
+	name := GetString(first, "Name")
+	log.Printf("WARNING: no administrator found; acting as %q (%s). Set JELLYFIN_USER_ID to choose a user.", name, GetString(first, "Id"))
+	return GetString(first, "Id"), name, nil
 }
 
 // matchConfiguredUser finds the user named by JELLYFIN_USER_ID. An ID match
 // takes precedence over a name match. Jellyfin writes IDs as 32 hex digits
 // without dashes, so both sides are compared in that form.
-func matchConfiguredUser(users []map[string]any, configured string) (string, error) {
+func matchConfiguredUser(users []map[string]any, configured string) (string, string, error) {
 	wantID := NormalizeID(configured)
 	for _, u := range users {
 		if id := GetString(u, "Id"); id != "" && NormalizeID(id) == wantID {
-			return id, nil
+			return id, GetString(u, "Name"), nil
 		}
 	}
 	for _, u := range users {
 		if id := GetString(u, "Id"); id != "" && strings.EqualFold(GetString(u, "Name"), configured) {
 			log.Printf("JELLYFIN_USER_ID %q resolved to user ID %s", configured, id)
-			return id, nil
+			return id, GetString(u, "Name"), nil
 		}
 	}
-	return "", fmt.Errorf("JELLYFIN_USER_ID %q does not match any user ID or username on the Jellyfin server", configured)
+	return "", "", fmt.Errorf("JELLYFIN_USER_ID %q does not match any user ID or username on the Jellyfin server", configured)
 }

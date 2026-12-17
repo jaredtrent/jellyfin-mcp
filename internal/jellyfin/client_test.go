@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const testAPIKey = "test-key-0123456789abcdef"
@@ -466,5 +468,102 @@ func TestGetTrimsItemsToLimit(t *testing.T) {
 	}
 	if got := len(ToSlice(result["Items"])); got != 3 {
 		t.Errorf("without Limit: Items = %d, want 3", got)
+	}
+}
+
+func TestPostBackupCreateExtendsClientTimeout(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"Path":"/config/data/backups/jellyfin-backup-1.zip"}`))
+	})
+	c.httpClient.Timeout = 20 * time.Millisecond
+
+	var info map[string]any
+	if err := c.Get(context.Background(), "/System/Info", nil, &info); err == nil {
+		t.Fatal("expected ordinary /System/Info request to time out under 20ms client timeout")
+	}
+
+	var manifest map[string]any
+	if err := c.Post(context.Background(), "/Backup/Create", nil, map[string]any{"Database": true}, &manifest); err != nil {
+		t.Fatalf("expected /Backup/Create to extend short client timeout, got: %v", err)
+	}
+	if GetString(manifest, "Path") != "/config/data/backups/jellyfin-backup-1.zip" {
+		t.Errorf("manifest = %v", manifest)
+	}
+}
+
+func TestWriteErrResult_DistinguishesOutcomeUnknownFromDefiniteFailure(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	c.httpClient.Timeout = 15 * time.Millisecond
+	timeoutErr := c.PostNoContent(context.Background(), "/Users/Configuration", nil, map[string]any{})
+	if timeoutErr == nil || !OutcomeUnknown(timeoutErr) {
+		t.Fatalf("expected OutcomeUnknown timeout error, got %v", timeoutErr)
+	}
+
+	for _, err := range []error{
+		&APIError{StatusCode: http.StatusBadGateway, Body: "bad gateway"},
+		&APIError{StatusCode: http.StatusGatewayTimeout, Body: "gateway timeout"},
+		timeoutErr,
+	} {
+		res := WriteErrResult("Failed to create user", err, "Check 'list' to see whether the user exists before retrying.")
+		if !res.IsError {
+			t.Fatalf("expected IsError=true for %v", err)
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		if !strings.Contains(text, "the outcome is unknown") || !strings.Contains(text, "Check 'list'") {
+			t.Errorf("OutcomeUnknown error missing recovery guidance: %q", text)
+		}
+	}
+
+	definiteErr := &APIError{StatusCode: http.StatusInternalServerError, Body: "boom"}
+	res := WriteErrResult("Failed to start playback", definiteErr, "Check active sessions with jellyfin_sessions list before retrying.", ". Verify the session_id is valid using jellyfin_sessions.")
+	text := res.Content[0].(*mcp.TextContent).Text
+	want := "Failed to start playback: API error 500: boom. Verify the session_id is valid using jellyfin_sessions."
+	if text != want {
+		t.Errorf("definite failure text = %q, want %q", text, want)
+	}
+}
+
+type repeatByteReader struct {
+	b         byte
+	remaining int64
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := 0; i < n; i++ {
+		p[i] = r.b
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func TestResponseBodyExceedingMaxResponseBodyBytesReturnsExplicitError(t *testing.T) {
+	var serveBytes int64
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, &repeatByteReader{b: 'A', remaining: serveBytes})
+	})
+
+	serveBytes = MaxResponseBodyBytes + 1
+	raw, err := c.GetRaw(context.Background(), "/System/Logs/Log", nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 50 MiB limit") {
+		t.Fatalf("GetRaw(MaxResponseBodyBytes+1): got len=%d err=%v, want explicit >50 MiB error", len(raw), err)
+	}
+
+	// A response strictly within the 50 MiB cap succeeds without error.
+	serveBytes = 1024
+	okRaw, err := c.GetRaw(context.Background(), "/System/Logs/Log", nil)
+	if err != nil || len(okRaw) != 1024 {
+		t.Fatalf("GetRaw(1024): len=%d err=%v", len(okRaw), err)
 	}
 }

@@ -1,8 +1,10 @@
 package jellyfin
 
 import (
+	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -127,10 +129,10 @@ func TestGetInt(t *testing.T) {
 			want: -5,
 		},
 		{
-			name: "int value (not float64, returns 0)",
+			name: "int value",
 			m:    map[string]any{"count": 42},
 			key:  "count",
-			want: 0,
+			want: 42,
 		},
 	}
 
@@ -761,27 +763,27 @@ func TestFormatGB(t *testing.T) {
 		},
 		{
 			name:  "small - under 100 GB (2 decimal places)",
-			bytes: 50 * BytesPerGB,
+			bytes: 50 * BytesPerGiB,
 			want:  "50.00 GB",
 		},
 		{
 			name:  "fractional GB (2 decimal places)",
-			bytes: int64(1.5 * float64(BytesPerGB)),
+			bytes: int64(1.5 * float64(BytesPerGiB)),
 			want:  "1.50 GB",
 		},
 		{
 			name:  "exactly 100 GB (1 decimal place)",
-			bytes: 100 * BytesPerGB,
+			bytes: 100 * BytesPerGiB,
 			want:  "100.0 GB",
 		},
 		{
 			name:  "large - over 100 GB (1 decimal place)",
-			bytes: 500 * BytesPerGB,
+			bytes: 500 * BytesPerGiB,
 			want:  "500.0 GB",
 		},
 		{
 			name:  "very large - 1 TB",
-			bytes: 1024 * BytesPerGB,
+			bytes: 1024 * BytesPerGiB,
 			want:  "1024.0 GB",
 		},
 		{
@@ -791,12 +793,12 @@ func TestFormatGB(t *testing.T) {
 		},
 		{
 			name:  "exactly 1 GB",
-			bytes: BytesPerGB,
+			bytes: BytesPerGiB,
 			want:  "1.00 GB",
 		},
 		{
 			name:  "just under 100 GB boundary",
-			bytes: 99*BytesPerGB + BytesPerGB*99/100, // ~99.99 GB
+			bytes: 99*BytesPerGiB + BytesPerGiB*99/100, // ~99.99 GB
 			want:  "99.99 GB",
 		},
 	}
@@ -820,24 +822,24 @@ func TestMaskToken(t *testing.T) {
 		want  string
 	}{
 		{
-			name:  "short token (under 12 chars)",
+			name:  "short token (under 8 chars, masked without trailing reveal)",
 			token: "abc",
-			want:  "abc",
+			want:  "...",
 		},
 		{
-			name:  "exactly 12 chars (at boundary, shown in full)",
-			token: "123456789012",
-			want:  "123456789012",
+			name:  "exactly 8 chars (at boundary, masked without trailing reveal)",
+			token: "12345678",
+			want:  "...",
 		},
 		{
-			name:  "13 chars (just over boundary, masked)",
-			token: "1234567890123",
-			want:  "1234...0123",
+			name:  "9 chars (just over boundary, reveals last 4 only)",
+			token: "123456789",
+			want:  "...6789",
 		},
 		{
-			name:  "long token",
+			name:  "long token reveals last 4 only",
 			token: "abcdefghijklmnopqrstuvwxyz",
-			want:  "abcd...wxyz",
+			want:  "...wxyz",
 		},
 		{
 			name:  "empty token",
@@ -847,12 +849,12 @@ func TestMaskToken(t *testing.T) {
 		{
 			name:  "single char",
 			token: "x",
-			want:  "x",
+			want:  "...",
 		},
 		{
-			name:  "16 char hex token",
-			token: "a1b2c3d4e5f6g7h8",
-			want:  "a1b2...g7h8",
+			name:  "32 char hex token",
+			token: "000000000000000000000000deadbeef",
+			want:  "...beef",
 		},
 	}
 
@@ -1234,12 +1236,12 @@ func TestFormatJSON(t *testing.T) {
 		{
 			name: "map",
 			v:    map[string]any{"key": "value"},
-			want: "{\n  \"key\": \"value\"\n}",
+			want: `{"key":"value"}`,
 		},
 		{
 			name: "slice",
 			v:    []string{"a", "b"},
-			want: "[\n  \"a\",\n  \"b\"\n]",
+			want: `["a","b"]`,
 		},
 		{
 			name: "string",
@@ -1259,7 +1261,7 @@ func TestFormatJSON(t *testing.T) {
 		{
 			name: "nested map",
 			v:    map[string]any{"outer": map[string]any{"inner": "value"}},
-			want: "{\n  \"outer\": {\n    \"inner\": \"value\"\n  }\n}",
+			want: `{"outer":{"inner":"value"}}`,
 		},
 		{
 			name: "invalid value (channel)",
@@ -1480,5 +1482,177 @@ func TestApplyMetadataFields_StripsResponseOnlyPlaybackFields(t *testing.T) {
 	}
 	if got := current["ProviderIds"]; !reflect.DeepEqual(got, providerIDs) {
 		t.Errorf("ProviderIds = %v, want %v", got, providerIDs)
+	}
+}
+
+func TestSharedFormattingAndDistanceHelpers(t *testing.T) {
+	if got := *Ptr(42); got != 42 {
+		t.Errorf("*Ptr(42) = %d, want 42", got)
+	}
+	var nilStrings []string
+	if got := NonNilSlice(nilStrings); got == nil || len(got) != 0 {
+		t.Errorf("NonNilSlice(nil) = %#v, want non-nil empty slice", got)
+	}
+	if got := FormatByteSize(12 * BytesPerDecimalTB); got != "12.00 TB (10.91 TiB)" {
+		t.Errorf("FormatByteSize(12 TB) = %q", got)
+	}
+	if got := FormatByteSize(72 * BytesPerDecimalGB); got != "72.00 GB (67.06 GiB)" {
+		t.Errorf("FormatByteSize(72 GB) = %q", got)
+	}
+	if got := FormatByteSize(500); got != "500 B" {
+		t.Errorf("FormatByteSize(500) = %q", got)
+	}
+	if got := SanitizeURLCredentials("http://user:pass@iptv.example.com/live.m3u?token=secret"); got != "http://iptv.example.com (path, credentials, and query removed)" {
+		t.Errorf("SanitizeURLCredentials = %q", got)
+	}
+	if got := SanitizeURLCredentials("/data/recordings"); got != "/data/recordings" {
+		t.Errorf("SanitizeURLCredentials(local path) = %q", got)
+	}
+	if got := LevenshteinDistance("café", "cafe"); got != 1 {
+		t.Errorf("LevenshteinDistance(café, cafe) = %d, want 1", got)
+	}
+	if got := FormatTrackTicks(215 * TicksPerSecond); got != "3:35" {
+		t.Errorf("FormatTrackTicks(215s) = %q, want 3:35", got)
+	}
+	if got := FormatClockTicksPadded(3661 * TicksPerSecond); got != "01:01:01" {
+		t.Errorf("FormatClockTicksPadded(3661s) = %q, want 01:01:01", got)
+	}
+	if title, yr := SplitTrailingYear("Night Ferry (1982)"); title != "Night Ferry" || yr != 1982 {
+		t.Errorf("SplitTrailingYear = (%q, %d), want (Night Ferry, 1982)", title, yr)
+	}
+	if !HasHTTPStatus(&APIError{StatusCode: 403, Body: "forbidden"}, 401, 403) {
+		t.Error("HasHTTPStatus(403) = false, want true")
+	}
+	if HasHTTPStatus(errors.New("plain error"), 404) {
+		t.Error("HasHTTPStatus(plain) = true, want false")
+	}
+	libErr := &LibraryNotFoundError{Target: "Sci-Fi", Message: "no library matches 'Sci-Fi'"}
+	if !IsLibraryNotFoundError(libErr) {
+		t.Error("IsLibraryNotFoundError = false, want true")
+	}
+	uErr := &UserResolveError{Kind: UserResolveNotFound, Detail: "no user named 'ghost'"}
+	if withTool := FormatUserResolveError(uErr, true); !strings.Contains(withTool, "jellyfin_users action=list") {
+		t.Errorf("FormatUserResolveError(true) = %q", withTool)
+	}
+	if withoutTool := FormatUserResolveError(uErr, false); strings.Contains(withoutTool, "jellyfin_users") {
+		t.Errorf("FormatUserResolveError(false) = %q", withoutTool)
+	}
+	s := SchemaFor[BrowseInput]()
+	WithPropBounds(s, "limit", Ptr(1.0), Ptr(500.0))
+	if prop := s.Properties["limit"]; prop == nil || prop.Minimum == nil || *prop.Minimum != 1.0 || prop.Maximum == nil || *prop.Maximum != 500.0 {
+		t.Errorf("WithPropBounds limit = %+v", prop)
+	}
+}
+
+func TestValidateExternalHTTPURL(t *testing.T) {
+	allowed := []string{
+		"https://repo.jellyfin.org/files/plugin/manifest.json",
+		"https://images.example.com/poster.jpg?size=original",
+		"http://example.com:8080/manifest.json",
+		"https://8.8.8.8/image.png",
+		"https://app.8.8.8.8.nip.io/manifest.json",
+	}
+	for _, u := range allowed {
+		got, err := ValidateExternalHTTPURL("  "+u+"  ", "test_url")
+		if err != nil || got != u {
+			t.Errorf("ValidateExternalHTTPURL(%q) = (%q, %v), want (%q, nil)", u, got, err, u)
+		}
+	}
+
+	blocked := []string{
+		"",
+		"   ",
+		"ftp://example.com/manifest.json",
+		"file:///etc/passwd",
+		"gopher://127.0.0.1:70/_",
+		"https://user:secret@example.com/manifest.json",
+		"http://localhost/a.jpg",
+		"http://localhost./a.jpg",
+		"http://sub.localhost./a.jpg",
+		"http://jellyfin.local/a.jpg",
+		"http://host.docker.internal:8096/System/Info",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://metadata/computeMetadata/v1/",
+		"http://instance-data/latest/meta-data/",
+		"http://nas.home.arpa/manifest.json",
+		"http://router.lan/manifest.json",
+		"http://127.0.0.1:8080/a.jpg",
+		"http://[::1]:8096/a.jpg",
+		"http://[::ffff:127.0.0.1]/a.jpg",
+		"http://[::ffff:192.168.0.10]/a.jpg",
+		"http://192.168.0.10/admin",
+		"http://10.0.0.1/internal",
+		"http://172.17.0.1:2375/containers/json",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[fe80::1]/a.jpg",
+		"http://[fc00::1]/a.jpg",
+		"http://100.64.0.1/cgnat",
+		"http://0.0.0.0/zero",
+		"http://255.255.255.255/bcast",
+		"http://127.0.0.1.nip.io/manifest.json",
+		"http://app.192.168.1.50.sslip.io/manifest.json",
+		"http://10-0-0-1.xip.io/manifest.json",
+		"http://7f000001.nip.io/manifest.json",
+		"http://localtest.me/manifest.json",
+		"http://0177.0.0.1/octal",
+		"http://0x7f000001/hex",
+		"http://2130706433/dword",
+	}
+	for _, u := range blocked {
+		if got, err := ValidateExternalHTTPURL(u, "test_url"); err == nil {
+			t.Errorf("ValidateExternalHTTPURL(%q) unexpectedly succeeded with %q", u, got)
+		}
+	}
+
+	if _, err := ValidateExternalHTTPURL("ftp://example.com/manifest.json", "repos[0].Url"); err == nil || !strings.Contains(err.Error(), "http:// or https://") {
+		t.Errorf("non-http scheme error = %v, want 'http:// or https://' substring", err)
+	}
+}
+
+func TestApplyMetadataFields_WithTypedExtraFields(t *testing.T) {
+	current := map[string]any{
+		"Id":      "item-2",
+		"Name":    "Original",
+		"Genres":  []any{"Drama"},
+		"Tags":    []any{"keep", "drop"},
+		"Studios": []any{map[string]any{"Name": "Old Studio"}},
+	}
+	critic := 88.5
+	ep := 4
+	season := 2
+	ApplyMetadataFields(current, MetadataInput{Name: "Renamed"}, MetadataExtraFields{
+		OriginalTitle:     "Le Titre",
+		Tagline:           "A tagline",
+		AddGenres:         []string{"Thriller"},
+		AddTags:           []string{"added"},
+		RemoveTags:        []string{"drop"},
+		AddStudios:        []string{"New Studio"},
+		RemoveStudios:     []string{"Old Studio"},
+		People:            []MetadataPersonCredit{{Name: "Jane Doe", Type: "Director"}, {Name: "John Roe", Role: "Detective"}},
+		CriticRating:      &critic,
+		IndexNumber:       &ep,
+		ParentIndexNumber: &season,
+	})
+	if current["Name"] != "Renamed" || current["OriginalTitle"] != "Le Titre" {
+		t.Errorf("titles = Name:%v OriginalTitle:%v", current["Name"], current["OriginalTitle"])
+	}
+	if !reflect.DeepEqual(current["Genres"], []string{"Drama", "Thriller"}) {
+		t.Errorf("Genres = %v", current["Genres"])
+	}
+	if !reflect.DeepEqual(current["Tags"], []string{"keep", "added"}) {
+		t.Errorf("Tags = %v", current["Tags"])
+	}
+	if !reflect.DeepEqual(current["Studios"], []map[string]any{{"Name": "New Studio"}}) {
+		t.Errorf("Studios = %v", current["Studios"])
+	}
+	wantPeople := []map[string]any{
+		{"Name": "Jane Doe", "Type": "Director"},
+		{"Name": "John Roe", "Type": "Actor", "Role": "Detective"},
+	}
+	if !reflect.DeepEqual(current["People"], wantPeople) {
+		t.Errorf("People = %v, want %v", current["People"], wantPeople)
+	}
+	if current["CriticRating"] != 88.5 || current["IndexNumber"] != 4 || current["ParentIndexNumber"] != 2 {
+		t.Errorf("numbers = CriticRating:%v IndexNumber:%v ParentIndexNumber:%v", current["CriticRating"], current["IndexNumber"], current["ParentIndexNumber"])
 	}
 }

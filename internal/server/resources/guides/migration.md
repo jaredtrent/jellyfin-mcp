@@ -10,7 +10,7 @@ Point each Jellyfin library at the folder the Plex library uses, such as `/media
 
 ### Watch History
 
-The official migration page links migrate-plex-to-jellyfin, at `https://github.com/wilmardo/migrate-plex-to-jellyfin`, which copies watched status from Plex into Jellyfin accounts. For a handful of items, `jellyfin_user_data action=mark_played` marks one item played, and `action=set_user_data` sets its play count and played state; both change one item per call.
+The official migration page links migrate-plex-to-jellyfin, at `https://github.com/wilmardo/migrate-plex-to-jellyfin`, which copies watched status from Plex into Jellyfin accounts. For smaller lists, `jellyfin_user_data` (`mark_played`, `mark_unplayed`, `favorite`, and `set_user_data`) accepts `item_ids` batches of up to 50 items per call.
 
 ### Plugin Equivalents
 

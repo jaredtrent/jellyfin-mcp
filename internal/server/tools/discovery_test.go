@@ -2,6 +2,7 @@ package tools_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -90,7 +91,7 @@ func TestSearch_QueriesItemsWithUserIDParam(t *testing.T) {
 	}
 }
 
-func TestSearch_MoreResultsHintOffersNoPaging(t *testing.T) {
+func TestSearch_MoreResultsSetsNextStartIndexAndMoreNote(t *testing.T) {
 	mc := &mockClient{
 		getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
 			return jsonInto(map[string]any{
@@ -109,16 +110,124 @@ func TestSearch_MoreResultsHintOffersNoPaging(t *testing.T) {
 	})
 
 	out := structured[jf.ItemListOutput](t, result)
-	if out.NextStartIndex != nil {
-		t.Errorf("next_start_index = %d, want none: a search cannot be paged", *out.NextStartIndex)
+	if out.NextStartIndex == nil || *out.NextStartIndex != 2 {
+		t.Errorf("next_start_index = %v, want 2", out.NextStartIndex)
 	}
-	if text := resultText(t, result); strings.Contains(text, "start_index") || strings.Contains(text, "jellyfin_browse") {
-		t.Errorf("hint must not offer paging a search, got: %s", text)
-	}
-	for _, want := range []string{"Refine the query", "narrow it with type", "raise limit"} {
+	for _, want := range []string{"Showing 2 of 6", "start_index=2", "raise limit", "refine the query or narrow it with type"} {
 		if !hasNote(out.Notes, want) {
 			t.Errorf("expected a note containing %q, got: %v", want, out.Notes)
 		}
+	}
+}
+
+func TestSearch_TypesPagingFiltersAndPersonBounds(t *testing.T) {
+	var gotEndpoint string
+	var gotParams url.Values
+	mc := &mockClient{
+		serverVersion: "12.1.0",
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			switch endpoint {
+			case "/Users":
+				return jsonInto([]map[string]any{
+					{"Id": "u-sam", "Name": "Sam"},
+				}, dest)
+			case "/Library/VirtualFolders":
+				return jsonInto([]map[string]any{
+					{"Name": "Movies", "ItemId": "lib-movies"},
+				}, dest)
+			default:
+				gotEndpoint, gotParams = endpoint, maps.Clone(params)
+				if endpoint == "/Persons" {
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{"Id": "p-1", "Name": "Director One", "Type": "Person"},
+							{"Id": "p-2", "Name": "Director Two", "Type": "Person"},
+						},
+						"TotalRecordCount": 2,
+					}, dest)
+				}
+				return jsonInto(map[string]any{
+					"Items":            []map[string]any{},
+					"TotalRecordCount": 0,
+				}, dest)
+			}
+		},
+	}
+
+	// 1. Reject unknown or mixed item+catalog types and invalid cross-type params.
+	for _, bad := range []map[string]any{
+		{"query": "Test", "type": "Movies"},
+		{"query": "Test", "type": "Movie,Person"},
+		{"query": "Test", "type": "Movie", "person_types": "Director"},
+		{"type": "Person", "exclude_item_types": "Episode"},
+	} {
+		if res := callTool(t, mc, "", "jellyfin_search", bad); !res.IsError {
+			t.Errorf("expected error for %v, got %s", bad, resultText(t, res))
+		}
+	}
+
+	// 2. Comma-separated item types, exclude_item_types, parent_id, is_favorite, user_id, start_index, trimmed query, and 0-match echo note.
+	emptyOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{
+		"query":              "  Starlightr  ",
+		"type":               "movie, series",
+		"exclude_item_types": "episode",
+		"parent_id":          "Movies",
+		"is_favorite":        true,
+		"user_id":            "Sam",
+		"start_index":        30,
+		"limit":              700,
+	}))
+	if gotEndpoint != "/Items" || gotParams.Get("searchTerm") != "Starlightr" || gotParams.Get("IncludeItemTypes") != "Movie,Series" || gotParams.Get("ExcludeItemTypes") != "Episode" || gotParams.Get("ParentId") != "lib-movies" || gotParams.Get("IsFavorite") != "true" || gotParams.Get("UserId") != "u-sam" || gotParams.Get("StartIndex") != "30" {
+		t.Errorf("endpoint=%q params=%v", gotEndpoint, gotParams)
+	}
+	if !hasNote(emptyOut.Notes, "clamped from 700 to 500") || !hasNote(emptyOut.Notes, "Starlightr") || !hasNote(emptyOut.Notes, "Sam") {
+		t.Errorf("empty notes = %v", emptyOut.Notes)
+	}
+
+	// 3. type=Person (case-insensitive) with person_types and /Persons page-size lower-bound disclosure.
+	personOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{
+		"type":         "person",
+		"person_types": "director",
+		"limit":        2,
+	}))
+	if gotEndpoint != "/Persons" || gotParams.Get("PersonTypes") != "Director" || gotParams.Has("ExcludePersonTypes") {
+		t.Errorf("person endpoint=%q params=%v", gotEndpoint, gotParams)
+	}
+	if !personOut.TotalIsLowerBound || !hasNote(personOut.Notes, "lower bound") {
+		t.Errorf("expected /Persons lower-bound flag and note, got %+v", personOut)
+	}
+
+	// 4. Whitespace query on Studio uses list-mode default (50) and does not send searchTerm; Studio with query trims searchTerm; note at limit=500 omits "raise limit".
+	_ = structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{
+		"type":  "Studio",
+		"query": "   ",
+	}))
+	if gotEndpoint != "/Studios" || gotParams.Has("searchTerm") || gotParams.Get("Limit") != "50" {
+		t.Errorf("studio whitespace query: endpoint=%q params=%v", gotEndpoint, gotParams)
+	}
+	_ = structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{
+		"type":      "Studio",
+		"query":     "  Beacon  ",
+		"parent_id": "Movies",
+	}))
+	if gotEndpoint != "/Studios" || gotParams.Get("searchTerm") != "Beacon" || gotParams.Get("ParentId") != "lib-movies" {
+		t.Errorf("studio query with parent_id: endpoint=%q params=%v", gotEndpoint, gotParams)
+	}
+
+	capClient := &mockClient{
+		getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
+			return jsonInto(map[string]any{
+				"Items":            []map[string]any{{"Id": "m-1", "Name": "Beacon", "Type": "Movie"}},
+				"TotalRecordCount": 900,
+			}, dest)
+		},
+	}
+	capOut := structured[jf.ItemListOutput](t, callTool(t, capClient, "", "jellyfin_search", map[string]any{
+		"query": "Beacon",
+		"limit": 500,
+	}))
+	if !hasNote(capOut.Notes, "limit is at max 500") || hasNote(capOut.Notes, "raise limit") {
+		t.Errorf("cap note = %v, want max-500 note without raise limit", capOut.Notes)
 	}
 }
 
@@ -178,12 +287,17 @@ func TestLibraries_HappyPath(t *testing.T) {
 						"ItemId":         "lib-1",
 						"CollectionType": "movies",
 						"Locations":      []string{"/media/movies"},
+						"RefreshStatus":  "Idle",
+						"LibraryOptions": map[string]any{"Enabled": true},
 					},
 					{
-						"Name":           "TV Shows",
-						"ItemId":         "lib-2",
-						"CollectionType": "tvshows",
-						"Locations":      []string{"/media/tv"},
+						"Name":            "TV Shows",
+						"ItemId":          "lib-2",
+						"CollectionType":  "tvshows",
+						"Locations":       []string{"/media/tv"},
+						"RefreshStatus":   "Active",
+						"RefreshProgress": 67.44,
+						"LibraryOptions":  map[string]any{"Enabled": false},
 					},
 				}, dest)
 			}
@@ -197,8 +311,160 @@ func TestLibraries_HappyPath(t *testing.T) {
 	if out.Count != 2 || len(out.Libraries) != 2 {
 		t.Fatalf("count = %d, %d libraries, want 2 of each", out.Count, len(out.Libraries))
 	}
-	if want := (jf.LibraryInfo{Name: "Movies", CollectionType: "movies", ItemID: "lib-1", Paths: []string{"/media/movies"}}); out.Libraries[0].Name != want.Name || out.Libraries[0].CollectionType != want.CollectionType || out.Libraries[0].ItemID != want.ItemID || !slices.Equal(out.Libraries[0].Paths, want.Paths) {
+	if want := (jf.LibraryInfo{Name: "Movies", CollectionType: "movies", ItemID: "lib-1", Paths: []string{"/media/movies"}, Enabled: true, RefreshStatus: "Idle"}); out.Libraries[0].Name != want.Name || out.Libraries[0].CollectionType != want.CollectionType || out.Libraries[0].ItemID != want.ItemID || !slices.Equal(out.Libraries[0].Paths, want.Paths) || out.Libraries[0].Enabled != want.Enabled || out.Libraries[0].RefreshStatus != want.RefreshStatus || out.Libraries[0].RefreshProgress != nil {
 		t.Errorf("libraries[0] = %+v, want %+v", out.Libraries[0], want)
+	}
+	if out.Libraries[1].Enabled || out.Libraries[1].RefreshStatus != "Active" || out.Libraries[1].RefreshProgress == nil || *out.Libraries[1].RefreshProgress != 67.4 {
+		t.Errorf("libraries[1] = %+v, want enabled=false, refresh_status=Active, refresh_progress=67.4", out.Libraries[1])
+	}
+}
+
+func TestLibraries_UserViewsFallbackPerUserErrorsMixedTypeAndResource(t *testing.T) {
+	// 1. Missing CollectionType defaults to "mixed", boxsets emits a BoxSet routing note, and jellyfin://libraries matches LibraryListOutput.
+	mixedClient := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+			if endpoint == "/Library/VirtualFolders" {
+				return jsonInto([]map[string]any{
+					{"Name": "Home Clips", "ItemId": "lib-mixed"},
+					{"Name": "Collections", "ItemId": "lib-box", "CollectionType": "boxsets"},
+				}, dest)
+			}
+			return nil
+		},
+	}
+	mixedOut := structured[jf.LibraryListOutput](t, callTool(t, mixedClient, "find-media", "jellyfin_libraries", nil))
+	if mixedOut.Count != 2 || mixedOut.Libraries[0].CollectionType != "mixed" {
+		t.Fatalf("mixed libraries = %+v", mixedOut)
+	}
+	if !hasNote(mixedOut.Notes, "jellyfin_browse") || !hasNote(mixedOut.Notes, "BoxSet") {
+		t.Errorf("expected boxsets note routing to jellyfin_browse type='BoxSet', got %v", mixedOut.Notes)
+	}
+
+	fullSess := newFullSession(t, mixedClient)
+	resRead, err := fullSess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "jellyfin://libraries"})
+	if err != nil || len(resRead.Contents) != 1 {
+		t.Fatalf("ReadResource(jellyfin://libraries): err=%v contents=%v", err, resRead)
+	}
+	var resOut jf.LibraryListOutput
+	if err := json.Unmarshal([]byte(resRead.Contents[0].Text), &resOut); err != nil {
+		t.Fatalf("jellyfin://libraries did not decode as LibraryListOutput: %v (%s)", err, resRead.Contents[0].Text)
+	}
+	if resOut.Count != 2 || len(resOut.Libraries) != 2 || resOut.Libraries[0].CollectionType != "mixed" {
+		t.Errorf("jellyfin://libraries resource = %+v", resOut)
+	}
+
+	// 2. Non-admin HTTP 403 on /Library/VirtualFolders falls back to GET /UserViews without paths and notes admin key requirement.
+	nonAdminClient := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			switch endpoint {
+			case "/Library/VirtualFolders":
+				return &jf.APIError{StatusCode: 403, Body: "Forbidden"}
+			case "/Users/test-user-id":
+				return jsonInto(map[string]any{"Id": "test-user-id", "Name": "reader"}, dest)
+			case "/UserViews":
+				if params.Get("userId") != "test-user-id" {
+					t.Errorf("UserViews userId = %q, want test-user-id", params.Get("userId"))
+				}
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "lib-1", "Name": "Movies", "CollectionType": "movies"},
+						{"Id": "lib-2", "Name": "Misc"},
+					},
+				}, dest)
+			}
+			return nil
+		},
+	}
+	fallbackOut := structured[jf.LibraryListOutput](t, callTool(t, nonAdminClient, "find-media", "jellyfin_libraries", nil))
+	if fallbackOut.Count != 2 || fallbackOut.User != "reader" || len(fallbackOut.Libraries[0].Paths) != 0 || fallbackOut.Libraries[1].CollectionType != "mixed" {
+		t.Errorf("403 fallback output = %+v", fallbackOut)
+	}
+	if !hasNote(fallbackOut.Notes, "reader") || !hasNote(fallbackOut.Notes, "administrator API key") {
+		t.Errorf("expected non-admin fallback note naming user and admin requirement, got %v", fallbackOut.Notes)
+	}
+
+	// 3. When /UserViews fallback also fails on 403, returns IsError naming the administrator API-key requirement without citing jellyfin_system_info.
+	bothForbidden := &mockClient{
+		getFunc: func(_ context.Context, _ string, _ url.Values, _ any) error {
+			return &jf.APIError{StatusCode: 403, Body: "Forbidden"}
+		},
+	}
+	forbidRes := callTool(t, bothForbidden, "find-media", "jellyfin_libraries", nil)
+	if !forbidRes.IsError {
+		t.Fatal("expected IsError when both VirtualFolders and UserViews fail with 403")
+	}
+	forbidText := resultText(t, forbidRes)
+	if !strings.Contains(forbidText, "administrator API key") || strings.Contains(forbidText, "jellyfin_system_info") {
+		t.Errorf("403 error text = %q, want admin requirement and no absent tool reference", forbidText)
+	}
+
+	// 4. Explicit user_id resolves username and calls GET /UserViews?userId=.
+	perUserClient := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			switch endpoint {
+			case "/Users":
+				return jsonInto([]map[string]any{
+					{"Id": "88112233445566778899aabbccddeeff", "Name": "Sam"},
+				}, dest)
+			case "/UserViews":
+				if params.Get("userId") != "88112233445566778899aabbccddeeff" {
+					t.Errorf("UserViews userId = %q, want Sam's ID", params.Get("userId"))
+				}
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "lib-kids", "Name": "Kids Movies", "CollectionType": "movies"},
+					},
+				}, dest)
+			case "/Library/VirtualFolders":
+				t.Error("VirtualFolders must not be called when user_id is specified")
+			}
+			return nil
+		},
+	}
+	userOut := structured[jf.LibraryListOutput](t, callTool(t, perUserClient, "find-media", "jellyfin_libraries", map[string]any{"user_id": "sam"}))
+	if userOut.Count != 1 || userOut.User != "Sam" || userOut.Libraries[0].Name != "Kids Movies" || len(userOut.Libraries[0].Paths) != 0 {
+		t.Errorf("per-user libraries = %+v", userOut)
+	}
+	if !hasNote(userOut.Notes, "Sam") || !hasNote(userOut.Notes, "paths") {
+		t.Errorf("per-user notes = %v", userOut.Notes)
+	}
+
+	// 5. Transport/5xx errors carry a tool-free unreachable hint, whereas 401 errors carry no unreachable/ping hint.
+	err503 := callTool(t, &mockClient{
+		getFunc: func(_ context.Context, _ string, _ url.Values, _ any) error {
+			return &jf.APIError{StatusCode: 503, Body: "Service Unavailable"}
+		},
+	}, "find-media", "jellyfin_libraries", nil)
+	if !err503.IsError || !strings.Contains(resultText(t, err503), "unreachable") || strings.Contains(resultText(t, err503), "jellyfin_system_info") {
+		t.Errorf("503 error = %q, want tool-free unreachable hint", resultText(t, err503))
+	}
+
+	err401 := callTool(t, &mockClient{
+		getFunc: func(_ context.Context, _ string, _ url.Values, _ any) error {
+			return &jf.APIError{StatusCode: 401, Body: "Unauthorized"}
+		},
+	}, "find-media", "jellyfin_libraries", nil)
+	if !err401.IsError || strings.Contains(resultText(t, err401), "unreachable") || strings.Contains(resultText(t, err401), "jellyfin_system_info") {
+		t.Errorf("401 error = %q, want no unreachable/ping hint", resultText(t, err401))
+	}
+
+	// 6. Stray argument rejected by schema validation before any Jellyfin request.
+	calls := 0
+	straySess := newTestSession(t, &mockClient{
+		getFunc: func(_ context.Context, _ string, _ url.Values, _ any) error {
+			calls++
+			return nil
+		},
+	}, "find-media")
+	strayRes, strayErr := straySess.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "jellyfin_libraries",
+		Arguments: map[string]any{"unexpected_field": "x"},
+	})
+	if strayErr == nil && (strayRes == nil || !strayRes.IsError) {
+		t.Error("expected schema rejection for unexpected_field on jellyfin_libraries")
+	}
+	if calls != 0 {
+		t.Errorf("HTTP calls = %d, want 0 on schema violation", calls)
 	}
 }
 
@@ -251,6 +517,234 @@ func TestGetItem_NotFound(t *testing.T) {
 	if !result.IsError {
 		t.Error("expected IsError to be true")
 	}
+}
+
+func TestGetItem_ValidationStatusBranchesAndEnrichment(t *testing.T) {
+	const validHexID = "09f7e30077cfcdf4946eb565fe7c3fa1"
+
+	for _, tc := range []struct {
+		name        string
+		itemID      string
+		userIDErr   error
+		getErr      error
+		wantSub     string
+		unwantedSub string
+	}{
+		{
+			name:    "empty item_id",
+			itemID:  "",
+			wantSub: "item_id is required",
+		},
+		{
+			name:    "whitespace item_id",
+			itemID:  "   ",
+			wantSub: "item_id is required",
+		},
+		{
+			name:        "GetUserID failure",
+			itemID:      validHexID,
+			userIDErr:   fmt.Errorf("user resolution down"),
+			wantSub:     "user resolution down",
+			unwantedSub: "jellyfin_search",
+		},
+		{
+			name:        "unmatched title passed as item_id returns not-found with search hint",
+			itemID:      "Harbor Office",
+			getErr:      &jf.APIError{StatusCode: 400, Body: `{"errors":{"itemId":["The value 'Harbor Office' is not valid."]}}`},
+			wantSub:     "no exact title match for \"Harbor Office\"",
+			unwantedSub: `"errors"`,
+		},
+		{
+			name:    "unknown 32-hex item_id returning 404",
+			itemID:  validHexID,
+			getErr:  &jf.APIError{StatusCode: 404, Body: "Not Found"},
+			wantSub: "no item found with item_id",
+		},
+		{
+			name:        "forbidden 403 omits search hint",
+			itemID:      validHexID,
+			getErr:      &jf.APIError{StatusCode: 403, Body: "Forbidden"},
+			wantSub:     "not visible to the connected user",
+			unwantedSub: "jellyfin_search",
+		},
+		{
+			name:        "server 500 omits search hint",
+			itemID:      validHexID,
+			getErr:      &jf.APIError{StatusCode: 500, Body: "Internal Server Error"},
+			wantSub:     "API error 500",
+			unwantedSub: "jellyfin_search",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := &mockClient{
+				getUserIDFunc: func(context.Context) (string, error) {
+					if tc.userIDErr != nil {
+						return "", tc.userIDErr
+					}
+					return "test-user-id", nil
+				},
+				getFunc: func(_ context.Context, endpoint string, _ url.Values, _ any) error {
+					if strings.HasPrefix(endpoint, "/Items/") {
+						return tc.getErr
+					}
+					return nil
+				},
+			}
+			res := callTool(t, mc, "", "jellyfin_get_item", map[string]any{"item_id": tc.itemID})
+			if !res.IsError {
+				t.Fatalf("expected IsError=true, got %s", resultText(t, res))
+			}
+			txt := resultText(t, res)
+			if !strings.Contains(txt, tc.wantSub) {
+				t.Errorf("got %q, want substring %q", txt, tc.wantSub)
+			}
+			if tc.unwantedSub != "" && strings.Contains(txt, tc.unwantedSub) {
+				t.Errorf("got %q, unwanted substring %q", txt, tc.unwantedSub)
+			}
+		})
+	}
+
+	t.Run("enriches user_data.user and library_name from VirtualFolders", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				switch endpoint {
+				case "/Items/" + validHexID:
+					return jsonInto(map[string]any{
+						"Id":   validHexID,
+						"Name": "Night Ferry",
+						"Type": "Movie",
+						"Path": "/srv/media/films/Night Ferry (2023)/Night Ferry.mkv",
+						"UserData": map[string]any{
+							"Played":                true,
+							"IsFavorite":            false,
+							"PlayCount":             1,
+							"PlaybackPositionTicks": 0,
+						},
+					}, dest)
+				case "/Items/" + validHexID + "/Collections":
+					return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+				case "/Users/test-user-id":
+					return jsonInto(map[string]any{"Id": "test-user-id", "Name": "mina"}, dest)
+				case "/Library/VirtualFolders":
+					return jsonInto([]map[string]any{
+						{"Name": "Media Root", "ItemId": "lib-root", "Locations": []string{"/srv/media"}},
+						{"Name": "Feature Films", "ItemId": "lib-films", "Locations": []string{"/srv/media/films"}},
+					}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+		out := structured[jf.DetailedItemOutput](t, callTool(t, mc, "", "jellyfin_get_item", map[string]any{"item_id": validHexID}))
+		if out.LibraryName != "Feature Films" || out.LibraryID != "lib-films" {
+			t.Errorf("library = %q (%q), want Feature Films (lib-films)", out.LibraryName, out.LibraryID)
+		}
+		if out.UserData == nil || out.UserData.User != "mina" || out.UserData.ResumePosition != "none" || out.UserData.ResumeTicks == nil || *out.UserData.ResumeTicks != 0 {
+			t.Errorf("user_data = %+v, want user=mina resume_position=none resume_ticks=0", out.UserData)
+		}
+	})
+
+	t.Run("resolves exact title match, disambiguates duplicate titles, and supports user_id and people_limit", func(t *testing.T) {
+		const annaID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+		people := make([]map[string]any, 0, 22)
+		for i := 0; i < 20; i++ {
+			people = append(people, map[string]any{"Id": fmt.Sprintf("actor-%d", i), "Name": fmt.Sprintf("Actor %d", i), "Type": "Actor", "Role": "Cast"})
+		}
+		people = append(people,
+			map[string]any{"Id": "dir-1", "Name": "Mira Solis", "Type": "Director"},
+			map[string]any{"Id": "wri-1", "Name": "Kenji Sato", "Type": "Writer"},
+		)
+
+		var detailUserID string
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				switch endpoint {
+				case "/Users":
+					return jsonInto([]map[string]any{
+						{"Id": "test-user-id", "Name": "mina"},
+						{"Id": annaID, "Name": "anna"},
+					}, dest)
+				case "/Items/Signal Fires":
+					return &jf.APIError{StatusCode: 400, Body: "invalid guid"}
+				case "/Items/Harbor Lights":
+					return &jf.APIError{StatusCode: 400, Body: "invalid guid"}
+				case "/Items":
+					term := params.Get("SearchTerm")
+					switch term {
+					case "Signal Fires":
+						return jsonInto(map[string]any{
+							"Items": []map[string]any{
+								{"Id": validHexID, "Name": "Signal Fires", "Type": "Movie", "ProductionYear": 2023},
+							},
+							"TotalRecordCount": 1,
+						}, dest)
+					case "Harbor Lights":
+						return jsonInto(map[string]any{
+							"Items": []map[string]any{
+								{"Id": "11111111111111111111111111111111", "Name": "Harbor Lights", "Type": "Movie", "ProductionYear": 1998},
+								{"Id": "22222222222222222222222222222222", "Name": "Harbor Lights", "Type": "Movie", "ProductionYear": 2022},
+							},
+							"TotalRecordCount": 2,
+						}, dest)
+					default:
+						return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+					}
+				case "/Items/" + validHexID:
+					detailUserID = params.Get("UserId")
+					return jsonInto(map[string]any{
+						"Id":     validHexID,
+						"Name":   "Signal Fires",
+						"Type":   "Movie",
+						"People": people,
+						"UserData": map[string]any{
+							"Played":                false,
+							"IsFavorite":            true,
+							"PlayedPercentage":      25.0,
+							"PlaybackPositionTicks": int64(18_000_000_000),
+						},
+					}, dest)
+				case "/Items/" + validHexID + "/Collections":
+					return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+
+		res := callTool(t, mc, "", "jellyfin_get_item", map[string]any{
+			"item_id":      "Signal Fires (2023)",
+			"user_id":      "anna",
+			"people_limit": 25,
+		})
+		if res.IsError {
+			t.Fatalf("unexpected error: %s", resultText(t, res))
+		}
+		out := structured[jf.DetailedItemOutput](t, res)
+		if detailUserID != annaID {
+			t.Errorf("detail UserId = %q, want %q", detailUserID, annaID)
+		}
+		if out.ID != validHexID || out.Name != "Signal Fires" {
+			t.Errorf("resolved item = %s (%s), want Signal Fires (%s)", out.Name, out.ID, validHexID)
+		}
+		if out.UserData == nil || out.UserData.User != "anna" || out.UserData.ResumePosition != "0:30:00" {
+			t.Errorf("user_data = %+v, want user=anna resume_position=0:30:00", out.UserData)
+		}
+		if len(out.People) != 22 || out.PeopleTruncated == nil || *out.PeopleTruncated {
+			t.Errorf("people len=%d truncated=%v, want 22 and false", len(out.People), out.PeopleTruncated)
+		}
+		if rawText := resultText(t, res); strings.Contains(rawText, `"favorite":true,"genres"`) || strings.Contains(rawText, `"progress":"25%"`) {
+			t.Errorf("top-level duplicate play state still present in JSON: %s", rawText)
+		}
+
+		ambig := callTool(t, mc, "", "jellyfin_get_item", map[string]any{"item_id": "Harbor Lights"})
+		if !ambig.IsError {
+			t.Fatalf("expected ambiguity error, got %s", resultText(t, ambig))
+		}
+		ambigTxt := resultText(t, ambig)
+		if !strings.Contains(ambigTxt, "1998") || !strings.Contains(ambigTxt, "2022") || !strings.Contains(ambigTxt, "11111111111111111111111111111111") {
+			t.Errorf("ambiguity error missing candidate years/IDs: %s", ambigTxt)
+		}
+	})
 }
 
 func TestBrowse_QueriesItemsWithUserIDParam(t *testing.T) {
@@ -484,7 +978,7 @@ func TestGetItem_NoCollectionsIsAnEmptyList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := read.Contents[0].Text; !strings.Contains(text, `"name": "Test Collection"`) {
+	if text := read.Contents[0].Text; !strings.Contains(text, `"name":"Test Collection"`) {
 		t.Errorf("the item resource does not list the collections: %s", text)
 	}
 }
@@ -521,8 +1015,11 @@ func TestRecommendationsRecentlyPlayed_QueriesItemsWithUserIDParam(t *testing.T)
 	if out.TotalCount == nil || *out.TotalCount != 1 || out.Items == nil || len(*out.Items) != 1 {
 		t.Fatalf("want total_count 1 and one item, got %+v", out)
 	}
-	if got := (*out.Items)[0].LastPlayed; got != "2026-01-02" {
-		t.Errorf("items[0].last_played = %q, want 2026-01-02", got)
+	if got := (*out.Items)[0].LastPlayed; got != "2026-01-02T03:04:05Z" {
+		t.Errorf("items[0].last_played = %q, want 2026-01-02T03:04:05Z", got)
+	}
+	if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "manually marked played") }) {
+		t.Errorf("expected marked-played note in %v", out.Notes)
 	}
 }
 
@@ -1058,7 +1555,10 @@ func TestBrowse_GroupBySeriesScans(t *testing.T) {
 	run := func(args map[string]any) ([]url.Values, jf.ItemListOutput) {
 		var scans []url.Values
 		mc := &mockClient{
-			getFunc: func(_ context.Context, _ string, params url.Values, dest any) error {
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				if endpoint != "/Items" {
+					return nil
+				}
 				scans = append(scans, params)
 				items := []map[string]any{
 					{"Id": "e1", "SeriesId": "s1", "SeriesName": ""},
@@ -1505,8 +2005,6 @@ func TestBrowse_GroupBySeriesRefusals(t *testing.T) {
 		"no type":         {map[string]any{"group_by_series": true}, "needs type=Episode"},
 		"no type + is_hd": {map[string]any{"is_hd": false, "group_by_series": true}, "needs type=Episode"},
 		"series + is_hd":  {map[string]any{"type": "Series", "is_hd": false, "group_by_series": true}, "needs type=Episode"},
-		"min date window": {map[string]any{"type": "Episode", "group_by_series": true, "min_date_created": "2024-01-01"}, "cannot be combined"},
-		"max date window": {map[string]any{"type": "Episode", "group_by_series": true, "max_date_created": "2024-01-01"}, "cannot be combined"},
 		"sort by":         {map[string]any{"type": "Episode", "group_by_series": true, "sort_by": "DateCreated"}, "sort_by and sort_order must be omitted"},
 		"sort order":      {map[string]any{"type": "Episode", "group_by_series": true, "sort_order": "Descending"}, "sort_by and sort_order must be omitted"},
 	} {
@@ -1610,9 +2108,9 @@ func TestBrowse_LanguageFilterMatchingNothingListsLanguages(t *testing.T) {
 		})
 	}
 	lib := &languageLibrary{}
-	callTool(t, lib.client("12.1.0"), "", "jellyfin_browse", map[string]any{"genre": "Genre A"})
+	callTool(t, lib.client("12.1.0"), "", "jellyfin_browse", map[string]any{"year": 1999})
 	if _, asked := lib.requests["/Items/Filters2"]; asked {
-		t.Error("asked for the library's languages without a language filter")
+		t.Error("asked Filters2 without a language, genre, or tag filter")
 	}
 }
 
@@ -1670,8 +2168,8 @@ func TestBrowse_DateCreatedRejectsOtherOrders(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{"sort_by", map[string]any{"min_date_created": "2026-01-01", "sort_by": "SortName"}, "sort_by must be omitted or DateCreated"},
-		{"sort_order", map[string]any{"max_date_created": "2026-01-01", "sort_order": "Ascending"}, "sort_order must be omitted or Descending"},
+		{"invalid sort_by", map[string]any{"min_date_created": "2026-01-01", "sort_by": "BadSortKey"}, "invalid sort_by"},
+		{"invalid sort_order", map[string]any{"max_date_created": "2026-01-01", "sort_order": "Sideways"}, "invalid sort_order"},
 		{"malformed date", map[string]any{"min_date_created": "last week"}, "min_date_created must be a date"},
 		{"reversed window", map[string]any{"min_date_created": "2026-02-01", "max_date_created": "2026-01-01"}, "is later than max_date_created"},
 	}
@@ -1721,7 +2219,7 @@ func TestBrowse_DateCreatedReportsTheScanBound(t *testing.T) {
 	if out.NextStartIndex == nil || *out.NextStartIndex != 50 {
 		t.Errorf("next_start_index = %v, want 50", out.NextStartIndex)
 	}
-	if want := fmt.Sprintf("Only the %d most recently added items were examined", jf.DefaultMaxItems); !hasNote(out.Notes, want) {
+	if want := fmt.Sprintf("Only the %d oldest items were examined", jf.DefaultMaxItems); !hasNote(out.Notes, want) {
 		t.Errorf("expected a note containing %q, got: %v", want, out.Notes)
 	}
 	scanned := 0
@@ -1860,7 +2358,7 @@ func TestDownloadLink_CarriesNoKey(t *testing.T) {
 			}, dest)
 		},
 	}
-	result := callTool(t, mc, "", "jellyfin_download_link", map[string]any{"item_id": "item-1"})
+	result := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "download_link", "item_id": "item-1"})
 	text := resultText(t, result)
 	if result.IsError {
 		t.Fatal(text)
@@ -1870,17 +2368,17 @@ func TestDownloadLink_CarriesNoKey(t *testing.T) {
 			t.Errorf("result contains %q: %s", banned, text)
 		}
 	}
-	for _, want := range []string{`"web_page": "http://localhost:8096/web/#/details?id=item-1"`, `"file_path": "/media/movies/test-movie.mkv"`, `"file_size_bytes": 1500`, "Download button"} {
+	for _, want := range []string{`"web_page":"http://localhost:8096/web/#/details?id=item-1"`, `"file_path":"/media/movies/test-movie.mkv"`, `"file_size_bytes":1500`, "Download button"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("expected %q in result, got: %s", want, text)
 		}
 	}
 }
 
-// People, artists, and genres are not library items, so a search for one of
+// People, studios, artists, and genres are not library items, so a search for one of
 // those types goes to the endpoint that lists them by name.
 func TestSearch_NameTypesUseTheirOwnEndpoints(t *testing.T) {
-	for typ, endpoint := range map[string]string{"Person": "/Persons", "MusicArtist": "/Artists", "Genre": "/Genres", "Movie": "/Items"} {
+	for typ, endpoint := range map[string]string{"Person": "/Persons", "Studio": "/Studios", "MusicArtist": "/Artists", "Genre": "/Genres", "Movie": "/Items"} {
 		var gotEndpoint string
 		var gotParams url.Values
 		mc := &mockClient{getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
@@ -1940,10 +2438,1238 @@ func TestBrowse_UnknownUserID(t *testing.T) {
 		return &jf.APIError{StatusCode: 404}
 	}}
 	res := callTool(t, mc, "", "jellyfin_browse", map[string]any{"user_id": "nobody"})
-	if text := resultText(t, res); !res.IsError || !strings.Contains(text, "No user has ID 'nobody'") || !strings.Contains(text, "jellyfin_users") {
+	if text := resultText(t, res); !res.IsError || !strings.Contains(text, "No user named 'nobody'") || !strings.Contains(text, "jellyfin_users") {
 		t.Errorf("result = %q (error %v)", text, res.IsError)
 	}
 	if queried {
 		t.Error("items were queried for an unknown user")
 	}
+}
+
+func TestPlaybackInfo_StreamsProfileNoteErrorCodeAndNoApiKey(t *testing.T) {
+	t.Run("includes streams, profile note, and strips token-bearing transcoding URL", func(t *testing.T) {
+		mc := &mockClient{
+			postFunc: func(_ context.Context, endpoint string, _ url.Values, _ any, dest any) error {
+				if endpoint != "/Items/movie-1/PlaybackInfo" {
+					t.Errorf("POST %s", endpoint)
+				}
+				return jsonInto(map[string]any{
+					"MediaSources": []map[string]any{{
+						"Id":                         "src-1",
+						"Name":                       "Test Movie 2160p",
+						"Container":                  "mkv",
+						"VideoType":                  "VideoFile",
+						"Size":                       20_000_000_000,
+						"Bitrate":                    18_000_000,
+						"SupportsDirectPlay":         true,
+						"SupportsDirectStream":       true,
+						"SupportsTranscoding":        true,
+						"TranscodingContainer":       "ts",
+						"TranscodingUrl":             "/Videos/src-1/main.m3u8?ApiKey=secret-token&api_key=secret-token&TranscodeReasons=AudioCodecNotSupported",
+						"DefaultAudioStreamIndex":    1,
+						"DefaultSubtitleStreamIndex": 2,
+						"MediaStreams": []map[string]any{
+							{"Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "BitDepth": 10, "VideoRange": "HDR", "VideoRangeType": "HDR10", "DisplayTitle": "4K HEVC HDR10"},
+							{"Index": 1, "Type": "Audio", "Codec": "eac3", "Channels": 6, "Language": "eng", "IsDefault": true, "DisplayTitle": "English 5.1"},
+							{"Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "DisplayTitle": "English"},
+						},
+					}},
+				}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "playback_info", "item_id": "movie-1"})
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatal(text)
+		}
+		for _, banned := range []string{"ApiKey", "api_key", "secret-token", "transcoding_url"} {
+			if strings.Contains(text, banned) {
+				t.Errorf("result leaked %q: %s", banned, text)
+			}
+		}
+		for _, want := range []string{
+			`"client_profile_evaluated":false`,
+			`"transcode_reasons_evaluated":true`,
+			"no client DeviceProfile or server TranscodeReasons evaluated",
+			`"video_codec":"hevc"`,
+			`"resolution":"3840x2160"`,
+			`"will_transcode":true`,
+			`"AudioCodecNotSupported"`,
+			`"default_audio_stream_index":1`,
+			`"default_subtitle_stream_index":2`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("expected %q in result, got: %s", want, text)
+			}
+		}
+	})
+
+	t.Run("surfaces PlaybackInfo ErrorCode as isError", func(t *testing.T) {
+		mc := &mockClient{
+			postFunc: func(_ context.Context, _ string, _ url.Values, _ any, dest any) error {
+				return jsonInto(map[string]any{"ErrorCode": "NoCompatibleStream"}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "playback_info", "item_id": "movie-1"})
+		if !res.IsError || !strings.Contains(resultText(t, res), "NoCompatibleStream") {
+			t.Errorf("got %q (isError=%v), want NoCompatibleStream error", resultText(t, res), res.IsError)
+		}
+	})
+
+	t.Run("rejects Series container when MediaSources is empty", func(t *testing.T) {
+		mc := &mockClient{
+			postFunc: func(_ context.Context, _ string, _ url.Values, _ any, dest any) error {
+				return jsonInto(map[string]any{"MediaSources": []any{}}, dest)
+			},
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				if endpoint == "/Items/series-1" {
+					return jsonInto(map[string]any{"Id": "series-1", "Name": "Signal Harbor", "Type": "Series", "IsFolder": true}, dest)
+				}
+				return nil
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "playback_info", "item_id": "series-1"})
+		if !res.IsError || !strings.Contains(resultText(t, res), "Series container") {
+			t.Errorf("got %q (isError=%v), want Series container error", resultText(t, res), res.IsError)
+		}
+	})
+}
+
+func TestDownloadLink_MultiVersionFolderAndCanDownload(t *testing.T) {
+	t.Run("multi-version item lists per-version sizes without summing", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				if endpoint != "/Items/movie-multi" {
+					t.Errorf("GET %s", endpoint)
+				}
+				return jsonInto(map[string]any{
+					"Id":          "movie-multi",
+					"Name":        "Harbor Crossing",
+					"Type":        "Movie",
+					"IsFolder":    false,
+					"CanDownload": true,
+					"Path":        "/media/movies/Harbor Crossing - 2160p.mkv",
+					"MediaSources": []map[string]any{
+						{
+							"Id":        "src-4k",
+							"Name":      "2160p Remux",
+							"Container": "mkv",
+							"Path":      "/media/movies/Harbor Crossing - 2160p.mkv",
+							"Size":      72_000_000_000,
+							"MediaStreams": []map[string]any{
+								{"Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160},
+							},
+						},
+						{
+							"Id":        "src-1080p",
+							"Name":      "1080p BluRay",
+							"Container": "mp4",
+							"Path":      "/media/movies/Harbor Crossing - 1080p.mp4",
+							"Size":      14_000_000_000,
+							"MediaStreams": []map[string]any{
+								{"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080},
+							},
+						},
+					},
+				}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "download_link", "item_id": "movie-multi"})
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatal(text)
+		}
+		for _, banned := range []string{"ApiKey", "api_key", "/Download", "86000000000", `"file_size_bytes":`} {
+			if strings.Contains(text, banned) {
+				t.Errorf("result contains banned %q: %s", banned, text)
+			}
+		}
+		for _, want := range []string{
+			`"version_count":2`,
+			`"can_download":true`,
+			`"72.00 GB (67.06 GiB)"`,
+			`"14.00 GB (13.04 GiB)"`,
+			`"3840x2160"`,
+			`"1920x1080"`,
+			`"is_primary":true`,
+			"Allow media downloading",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("expected %q in result, got: %s", want, text)
+			}
+		}
+	})
+
+	t.Run("series and album folders return isError naming child items", func(t *testing.T) {
+		for _, tc := range []struct {
+			itemType string
+			wantHint string
+		}{
+			{"Series", "jellyfin_tv_shows"},
+			{"Season", "jellyfin_tv_shows"},
+			{"MusicAlbum", "jellyfin_browse"},
+		} {
+			mc := &mockClient{
+				getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
+					return jsonInto(map[string]any{
+						"Id":       "folder-1",
+						"Name":     "Signal Harbor",
+						"Type":     tc.itemType,
+						"IsFolder": true,
+						"Path":     "/media/shows/Signal Harbor",
+					}, dest)
+				},
+			}
+			res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "download_link", "item_id": "folder-1"})
+			text := resultText(t, res)
+			if !res.IsError || !strings.Contains(text, tc.wantHint) {
+				t.Errorf("%s: got %q (isError=%v), want error containing %q", tc.itemType, text, res.IsError, tc.wantHint)
+			}
+		}
+	})
+
+	t.Run("CanDownload false surfaces permission warning", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
+				return jsonInto(map[string]any{
+					"Id":          "movie-locked",
+					"Name":        "Locked Film",
+					"Type":        "Movie",
+					"CanDownload": false,
+					"Path":        "/media/movies/locked.mkv",
+					"MediaSources": []map[string]any{
+						{"Id": "s1", "Size": 5_000_000_000},
+					},
+				}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "download_link", "item_id": "movie-locked"})
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatal(text)
+		}
+		if !strings.Contains(text, `"can_download":false`) || !strings.Contains(text, "CanDownload is false") {
+			t.Errorf("expected can_download:false warning, got: %s", text)
+		}
+	})
+}
+
+func TestItemExtras_LocalTrailersIncludesRemoteAndItemIDHint(t *testing.T) {
+	t.Run("returns remote_trailers alongside zero local trailers and strips trailer overview", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				switch endpoint {
+				case "/Items/movie-1":
+					return jsonInto(map[string]any{
+						"Id":   "movie-1",
+						"Name": "Harbor Lights",
+						"Type": "Movie",
+						"RemoteTrailers": []map[string]any{
+							{"Name": "Theatrical Trailer", "Url": "https://www.youtube.com/watch?v=example123"},
+						},
+					}, dest)
+				case "/Items/movie-1/LocalTrailers":
+					return jsonInto([]map[string]any{
+						{"Id": "lt-1", "Name": "Teaser", "Type": "Trailer", "Overview": "Long repeated movie overview that should be omitted"},
+					}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "local_trailers", "item_id": "movie-1"})
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatal(text)
+		}
+		for _, want := range []string{
+			"Local trailers (1), remote trailers (1):",
+			`"local_count":1`,
+			`"remote_count":1`,
+			`"https://www.youtube.com/watch?v=example123"`,
+			"Checked both local trailer files",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("expected %q in result, got: %s", want, text)
+			}
+		}
+		if strings.Contains(text, "Long repeated movie overview") {
+			t.Errorf("expected trailer overview to be omitted, got: %s", text)
+		}
+	})
+
+	t.Run("empty local and remote trailers explicitly states both were checked", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				switch endpoint {
+				case "/Items/movie-empty":
+					return jsonInto(map[string]any{"Id": "movie-empty", "Name": "Quiet Dusk", "Type": "Movie"}, dest)
+				case "/Items/movie-empty/LocalTrailers":
+					return jsonInto([]map[string]any{}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "local_trailers", "item_id": "movie-empty"})
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatal(text)
+		}
+		if !strings.Contains(text, "Local trailers (0), remote trailers (0):") || !strings.Contains(text, "both local trailer files and remote trailer metadata were checked") {
+			t.Errorf("unexpected empty trailers text: %s", text)
+		}
+	})
+
+	t.Run("400 or 404 on title passed as item_id returns jellyfin_search hint", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, _ url.Values, _ any) error {
+				return &jf.APIError{StatusCode: 400, Body: "Error processing request"}
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "theme_songs", "item_id": "Harbor Lights"})
+		text := resultText(t, res)
+		if !res.IsError || !strings.Contains(text, "jellyfin_search") {
+			t.Errorf("expected isError with jellyfin_search hint, got (isError=%v): %s", res.IsError, text)
+		}
+	})
+}
+
+func TestItemExtras_PlaybackInfoParamsThemeInheritanceSegmentsAndExtraType(t *testing.T) {
+	const (
+		taroID   = "dddd1111dddd1111dddd1111dddd1111"
+		movieID  = "aaaa1111aaaa1111aaaa1111aaaa1111"
+		seriesID = "bbbb2222bbbb2222bbbb2222bbbb2222"
+		epID     = "cccc3333cccc3333cccc3333cccc3333"
+	)
+	var lastPostParams url.Values
+	var lastPostBody map[string]any
+	var lastGetParams url.Values
+
+	mc := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			lastGetParams = params
+			switch endpoint {
+			case "/Users":
+				return jsonInto([]map[string]any{
+					{"Id": taroID, "Name": "taro"},
+				}, dest)
+			case "/Items/" + movieID + "/SpecialFeatures":
+				return jsonInto([]map[string]any{
+					{"Id": "sf-1", "Name": "Harbor Outtake", "Type": "Video", "ExtraType": "DeletedScene"},
+					{"Id": "sf-2", "Name": "Making of the Pier", "Type": "Video", "ExtraType": "BehindTheScenes"},
+				}, dest)
+			case "/Items/" + epID + "/ThemeSongs":
+				if params.Get("InheritFromParent") == "true" {
+					return jsonInto(map[string]any{
+						"OwnerId": seriesID,
+						"Items": []map[string]any{
+							{"Id": "th-1", "Name": "Main Title", "Type": "Audio"},
+						},
+					}, dest)
+				}
+				return jsonInto(map[string]any{"Items": []map[string]any{}}, dest)
+			case "/Items/" + epID + "/ThemeVideos":
+				return jsonInto(map[string]any{"Items": []map[string]any{}}, dest)
+			case "/Items/" + epID:
+				return jsonInto(map[string]any{"Id": epID, "Name": "Pilot", "Type": "Episode", "SeriesId": seriesID}, dest)
+			case "/Items/" + seriesID:
+				return jsonInto(map[string]any{"Id": seriesID, "Name": "Signal Fires", "Type": "Series", "IsFolder": true}, dest)
+			case "/MediaSegments/" + epID:
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Type": "Intro", "StartTicks": int64(300_000_000), "EndTicks": int64(1_050_000_000)},
+					},
+				}, dest)
+			case "/MediaSegments/" + seriesID:
+				return jsonInto(map[string]any{"Items": []map[string]any{}}, dest)
+			default:
+				return &jf.APIError{StatusCode: 404, Body: "not found"}
+			}
+		},
+		postFunc: func(_ context.Context, endpoint string, params url.Values, body any, dest any) error {
+			lastPostParams = params
+			lastPostBody, _ = body.(map[string]any)
+			if endpoint != "/Items/"+movieID+"/PlaybackInfo" {
+				return &jf.APIError{StatusCode: 404, Body: "not found"}
+			}
+			return jsonInto(map[string]any{
+				"MediaSources": []map[string]any{{
+					"Id":                   "src-1",
+					"Container":            "mkv",
+					"Bitrate":              int64(24_000_000),
+					"SupportsDirectPlay":   true,
+					"SupportsDirectStream": false,
+					"SupportsTranscoding":  false,
+					"MediaStreams": []map[string]any{
+						{"Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160},
+						{"Index": 1, "Type": "Audio", "Codec": "eac3", "Channels": 6},
+						{"Index": 2, "Type": "Subtitle", "Codec": "pgssub", "Language": "eng"},
+					},
+				}},
+			}, dest)
+		},
+	}
+
+	// playback_info forwards user_id, max_streaming_bitrate, subtitle_stream_index, and switches.
+	pbOut := structured[jf.ItemExtrasOutput](t, callTool(t, mc, "", "jellyfin_item_extras", map[string]any{
+		"action":                "playback_info",
+		"item_id":               movieID,
+		"user_id":               "taro",
+		"max_streaming_bitrate": 8_000_000,
+		"subtitle_stream_index": 2,
+		"enable_direct_stream":  false,
+		"enable_transcoding":    false,
+	}))
+	if pbOut.EvaluatedForUser != "taro" || pbOut.EvaluatedForUserID != taroID {
+		t.Errorf("evaluated user = %q (%q), want taro (%s)", pbOut.EvaluatedForUser, pbOut.EvaluatedForUserID, taroID)
+	}
+	if lastPostBody["MaxStreamingBitrate"] != int64(8_000_000) || lastPostParams.Get("subtitleStreamIndex") != "2" || lastPostParams.Get("enableTranscoding") != "false" {
+		t.Errorf("unexpected PlaybackInfo post body=%v params=%v", lastPostBody, lastPostParams)
+	}
+	if pbOut.Sources == nil || len(*pbOut.Sources) != 1 || (*pbOut.Sources)[0].ClientNeeds == "" {
+		t.Errorf("expected ClientNeeds on PlaybackSourceInfo, got: %+v", pbOut.Sources)
+	}
+	if !hasNote(pbOut.Notes, "exceeds requested max_streaming_bitrate") || !hasNote(pbOut.Notes, "pgssub") {
+		t.Errorf("expected bitrate-cap and PGS subtitle notes, got: %v", pbOut.Notes)
+	}
+
+	// special_features exposes extra_type and filters by extra_type for user_id.
+	sfOut := structured[jf.ItemExtrasOutput](t, callTool(t, mc, "", "jellyfin_item_extras", map[string]any{
+		"action":     "special_features",
+		"item_id":    movieID,
+		"user_id":    "taro",
+		"extra_type": "deletedscene",
+	}))
+	if lastGetParams.Get("UserId") != taroID || sfOut.Items == nil || len(*sfOut.Items) != 1 || (*sfOut.Items)[0].ExtraType != "DeletedScene" {
+		t.Errorf("special_features filter/user failed: items=%+v params=%v", sfOut.Items, lastGetParams)
+	}
+
+	// theme_songs without inherit_from_parent hints inherit_from_parent=true on empty Episode; with inherit_from_parent=true returns inherited theme and OwnerID.
+	emptyTheme := structured[jf.ItemExtrasOutput](t, callTool(t, mc, "", "jellyfin_item_extras", map[string]any{
+		"action":  "theme_songs",
+		"item_id": epID,
+	}))
+	if !hasNote(emptyTheme.Notes, "inherit_from_parent=true") {
+		t.Errorf("expected inherit_from_parent hint on empty episode theme_songs, got: %v", emptyTheme.Notes)
+	}
+	inhTheme := structured[jf.ItemExtrasOutput](t, callTool(t, mc, "", "jellyfin_item_extras", map[string]any{
+		"action":              "theme_songs",
+		"item_id":             epID,
+		"inherit_from_parent": true,
+	}))
+	if inhTheme.OwnerID != seriesID || inhTheme.Items == nil || len(*inhTheme.Items) != 1 {
+		t.Errorf("expected inherited theme song with OwnerID=%s, got: %+v", seriesID, inhTheme)
+	}
+
+	// segments formats h:mm:ss clock times, forwards includeSegmentTypes, and returns isError on Series containers.
+	segOut := structured[jf.ItemExtrasOutput](t, callTool(t, mc, "", "jellyfin_item_extras", map[string]any{
+		"action":        "segments",
+		"item_id":       epID,
+		"segment_types": []any{"intro"},
+	}))
+	if lastGetParams.Get("includeSegmentTypes") != "Intro" || segOut.Segments == nil || len(*segOut.Segments) != 1 || (*segOut.Segments)[0].Start != "0:00:30" || (*segOut.Segments)[0].End != "0:01:45" || (*segOut.Segments)[0].DurationSeconds != 75 {
+		t.Errorf("unexpected segments output: %+v (params=%v)", segOut.Segments, lastGetParams)
+	}
+	seriesSeg := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "segments", "item_id": seriesID})
+	if !seriesSeg.IsError || !strings.Contains(resultText(t, seriesSeg), "Series container") {
+		t.Errorf("expected Series container isError on segments, got: %s", resultText(t, seriesSeg))
+	}
+
+	// Stray cross-action param and 404 error handling.
+	strayRes := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "download_link", "item_id": movieID, "inherit_from_parent": true})
+	if !strayRes.IsError || !strings.Contains(resultText(t, strayRes), "inherit_from_parent") {
+		t.Errorf("expected stray param rejection, got: %s", resultText(t, strayRes))
+	}
+	notFound := callTool(t, mc, "", "jellyfin_item_extras", map[string]any{"action": "theme_videos", "item_id": "000000000000000000000000deadbeef"})
+	if !notFound.IsError {
+		t.Errorf("expected 404 isError on unknown item_id, got: %s", resultText(t, notFound))
+	}
+}
+
+func TestRecommendations_MovieRecsParentIDAndPremiereDate(t *testing.T) {
+	t.Run("movie_recs keeps separate baseline groups, dedupes within group only, drops empty groups, and passes ParentId", func(t *testing.T) {
+		var gotParams url.Values
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				switch endpoint {
+				case "/Library/VirtualFolders":
+					return jsonInto([]map[string]any{
+						{"Name": "Movies", "ItemId": "lib-movies-1", "CollectionType": "movies"},
+					}, dest)
+				case "/Movies/Recommendations":
+					gotParams = params
+					return jsonInto([]map[string]any{
+						{
+							"RecommendationType": "SimilarToRecentlyPlayed",
+							"BaselineItemName":   "Sunward Drift",
+							"CategoryId":         "base-1",
+							"Items": []map[string]any{
+								{"Id": "m-shared", "Name": "Amber Horizon", "Type": "Movie"},
+								{"Id": "m-shared", "Name": "Amber Horizon", "Type": "Movie"},
+							},
+						},
+						{
+							"RecommendationType": "SimilarToRecentlyPlayed",
+							"BaselineItemName":   "Cobalt Harbor",
+							"CategoryId":         "base-2",
+							"Items": []map[string]any{
+								{"Id": "m-shared", "Name": "Amber Horizon", "Type": "Movie"},
+								{"Id": "m-2", "Name": "Quiet Tide", "Type": "Movie"},
+							},
+						},
+						{
+							"RecommendationType": "HasDirectorFromRecentlyPlayed",
+							"BaselineItemName":   "Elena Vance",
+							"CategoryId":         "dir-1",
+							"Items":              []map[string]any{},
+						},
+					}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":    "movie_recs",
+			"parent_id": "Movies",
+			"limit":     5,
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if got := gotParams.Get("ParentId"); got != "lib-movies-1" {
+			t.Errorf("ParentId = %q, want lib-movies-1", got)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.Categories == nil || len(*out.Categories) != 2 {
+			t.Fatalf("categories = %+v, want 2 non-empty categories", out.Categories)
+		}
+		c0, c1 := (*out.Categories)[0], (*out.Categories)[1]
+		if c0.BaselineItemName != "Sunward Drift" || c0.CategoryID != "base-1" || len(c0.Items) != 1 || !strings.Contains(c0.Reason, "Sunward Drift") {
+			t.Errorf("category 0 = %+v", c0)
+		}
+		if c1.BaselineItemName != "Cobalt Harbor" || c1.CategoryID != "base-2" || len(c1.Items) != 2 || !strings.Contains(c1.Reason, "Cobalt Harbor") {
+			t.Errorf("category 1 = %+v", c1)
+		}
+		if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "Movies") }) {
+			t.Errorf("expected library filter note in %v", out.Notes)
+		}
+	})
+
+	t.Run("upcoming and next_up pass ParentId and include premiere_date", func(t *testing.T) {
+		seen := make(map[string]string)
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				switch endpoint {
+				case "/Library/VirtualFolders":
+					return jsonInto([]map[string]any{
+						{"Name": "TV Shows", "ItemId": "lib-tv-1", "CollectionType": "tvshows"},
+					}, dest)
+				case "/Shows/Upcoming", "/Shows/NextUp":
+					seen[endpoint] = params.Get("ParentId")
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{
+								"Id":                "ep-1",
+								"Name":              "Pilot",
+								"Type":              "Episode",
+								"SeriesName":        "Signal Fires",
+								"ParentIndexNumber": 1,
+								"IndexNumber":       2,
+								"PremiereDate":      "2026-12-15T00:00:00.0000000Z",
+							},
+						},
+						"TotalRecordCount": 1,
+					}, dest)
+				default:
+					return fmt.Errorf("unexpected endpoint %s", endpoint)
+				}
+			},
+		}
+
+		for _, act := range []string{"upcoming", "next_up"} {
+			res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+				"action":    act,
+				"parent_id": "TV Shows",
+			})
+			if res.IsError {
+				t.Fatalf("%s: %s", act, resultText(t, res))
+			}
+			out := structured[jf.RecommendationsOutput](t, res)
+			if out.Items == nil || len(*out.Items) != 1 || (*out.Items)[0].PremiereDate != "2026-12-15" {
+				t.Errorf("%s items = %+v, want premiere_date 2026-12-15", act, out.Items)
+			}
+		}
+		if seen["/Shows/Upcoming"] != "lib-tv-1" || seen["/Shows/NextUp"] != "lib-tv-1" {
+			t.Errorf("seen ParentId = %v, want lib-tv-1 on both", seen)
+		}
+	})
+
+	t.Run("upcoming flags episodes from Jellyfin 1-day lookback window", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "ep-past", "Name": "Yesterday Episode", "Type": "Episode", "SeriesName": "Signal Fires", "PremiereDate": "2020-01-01T00:00:00.0000000Z"},
+					},
+					"TotalRecordCount": 1,
+				}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{"action": "upcoming"})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "1-day lookback") }) {
+			t.Errorf("expected 1-day lookback note in %v", out.Notes)
+		}
+		if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "all libraries") }) {
+			t.Errorf("expected all-libraries scope note in %v", out.Notes)
+		}
+	})
+
+	t.Run("parent_id on suggestions or similar returns isError naming supported actions", func(t *testing.T) {
+		mc := &mockClient{}
+		for _, act := range []string{"suggestions", "similar"} {
+			args := map[string]any{
+				"action":    act,
+				"parent_id": "Movies",
+			}
+			if act == "similar" {
+				args["item_id"] = "00000000000000000000000000000001"
+			}
+			res := callTool(t, mc, "", "jellyfin_recommendations", args)
+			text := resultText(t, res)
+			if !res.IsError || !strings.Contains(text, "latest, next_up, resume, upcoming, movie_recs, recently_played") {
+				t.Errorf("%s: got isError=%v %q", act, res.IsError, text)
+			}
+		}
+	})
+}
+
+func TestRecommendations_ResumeLatestSuggestionsSimilarMovieRecsNextUpAndPaging(t *testing.T) {
+	var (
+		lastEndpoint string
+		lastParams   url.Values
+	)
+	mc := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			lastEndpoint = endpoint
+			lastParams = maps.Clone(params)
+			switch endpoint {
+			case "/Library/VirtualFolders":
+				return jsonInto([]map[string]any{
+					{"Name": "Movies", "ItemId": "00000000000000000000000000000010", "CollectionType": "movies"},
+					{"Name": "TV Shows", "ItemId": "00000000000000000000000000000020", "CollectionType": "tvshows"},
+				}, dest)
+			case "/UserItems/Resume":
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{
+							"Id":           "00000000000000000000000000000091",
+							"Name":         "Sunward Drift",
+							"Type":         "Movie",
+							"RunTimeTicks": int64(7200) * jf.TicksPerSecond,
+							"UserData": map[string]any{
+								"PlaybackPositionTicks": int64(1800) * jf.TicksPerSecond,
+								"PlayedPercentage":      25.0,
+								"LastPlayedDate":        "2026-05-01T21:15:00Z",
+							},
+						},
+					},
+					"TotalRecordCount": 1,
+				}, dest)
+			case "/Items/Latest":
+				return jsonInto([]map[string]any{
+					{"Id": "00000000000000000000000000000092", "Name": "Pilot", "Type": "Episode", "SeriesName": "Signal Fires", "DateCreated": "2026-05-02T14:00:00Z"},
+				}, dest)
+			case "/Items/Suggestions":
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "00000000000000000000000000000093", "Name": "Cobalt Harbor", "Type": "Movie", "UserData": map[string]any{"Played": true}},
+					},
+					"TotalRecordCount": 12,
+				}, dest)
+			case "/Items/00000000000000000000000000000099/Similar":
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "00000000000000000000000000000094", "Name": "Crimson Harbor", "Type": "Movie"},
+					},
+					"TotalRecordCount": 5,
+				}, dest)
+			case "/Movies/Recommendations":
+				return jsonInto([]map[string]any{
+					{
+						"RecommendationType": "SimilarToRecentlyPlayed",
+						"BaselineItemName":   "Sunward Drift",
+						"CategoryId":         "cat-1",
+						"Items": []map[string]any{
+							{"Id": "dup-1", "Name": "Shared Pick", "Type": "Movie"},
+						},
+					},
+					{
+						"RecommendationType": "SimilarToLikedItem",
+						"BaselineItemName":   "Cobalt Harbor",
+						"CategoryId":         "cat-2",
+						"Items": []map[string]any{
+							{"Id": "dup-1", "Name": "Shared Pick", "Type": "Movie"},
+						},
+					},
+				}, dest)
+			case "/Shows/NextUp":
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "ep-1", "Name": "Episode One", "Type": "Episode", "SeriesId": "00000000000000000000000000000055", "SeriesName": "Signal Fires", "Overview": "Long overview that should be omitted"},
+					},
+					"TotalRecordCount": 1,
+				}, dest)
+			case "/Items":
+				if params.Get("IncludeItemTypes") == "Series" {
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{"Id": "00000000000000000000000000000055", "Name": "Signal Fires", "Type": "Series"},
+						},
+						"TotalRecordCount": 1,
+					}, dest)
+				}
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "rp-3", "Name": "Third Movie", "Type": "Movie", "Overview": "Should be omitted", "UserData": map[string]any{"LastPlayedDate": "2026-04-10T19:30:00Z"}},
+					},
+					"TotalRecordCount": 10,
+				}, dest)
+			default:
+				return fmt.Errorf("unexpected endpoint %s", endpoint)
+			}
+		},
+	}
+
+	t.Run("resume returns progress, remaining_minutes, and type/library filters", func(t *testing.T) {
+		res := callTool(t, mc, "find-media", "jellyfin_recommendations", map[string]any{
+			"action":    "resume",
+			"parent_id": "Movies",
+			"type":      "Movie",
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastEndpoint != "/UserItems/Resume" || lastParams.Get("IncludeItemTypes") != "Movie" || lastParams.Get("ParentId") != "00000000000000000000000000000010" {
+			t.Errorf("unexpected resume query: endpoint=%s params=%v", lastEndpoint, lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.Items == nil || len(*out.Items) != 1 || (*out.Items)[0].RemainingMinutes == nil || *(*out.Items)[0].RemainingMinutes != 90 {
+			t.Errorf("unexpected resume items: %+v", out.Items)
+		}
+	})
+
+	t.Run("latest forwards type, is_played, group_items, and populates date_added", func(t *testing.T) {
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":      "latest",
+			"type":        "Episode",
+			"is_played":   false,
+			"group_items": false,
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastEndpoint != "/Items/Latest" || lastParams.Get("IncludeItemTypes") != "Episode" || lastParams.Get("IsPlayed") != "false" || lastParams.Get("GroupItems") != "false" {
+			t.Errorf("unexpected latest query: endpoint=%s params=%v", lastEndpoint, lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.Items == nil || len(*out.Items) != 1 || (*out.Items)[0].DateAdded != "2026-05-02" {
+			t.Errorf("expected date_added 2026-05-02, got %+v", out.Items)
+		}
+	})
+
+	t.Run("suggestions forwards type and media_type and reports total_count and played note", func(t *testing.T) {
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":     "suggestions",
+			"type":       "Movie",
+			"media_type": "Video",
+			"limit":      5,
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastEndpoint != "/Items/Suggestions" || lastParams.Get("type") != "Movie" || lastParams.Get("mediaType") != "Video" {
+			t.Errorf("unexpected suggestions query: endpoint=%s params=%v", lastEndpoint, lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.TotalCount == nil || *out.TotalCount != 12 {
+			t.Errorf("expected total_count=12, got %v", out.TotalCount)
+		}
+	})
+
+	t.Run("similar rejects non-GUID title with search hint and succeeds on 32-hex ID", func(t *testing.T) {
+		bad := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":  "similar",
+			"item_id": "Sunward Drift",
+		})
+		if !bad.IsError || !strings.Contains(resultText(t, bad), "jellyfin_search") {
+			t.Errorf("expected title rejection with jellyfin_search hint, got: %s", resultText(t, bad))
+		}
+
+		ok := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":  "similar",
+			"item_id": "00000000000000000000000000000099",
+			"limit":   2,
+		})
+		if ok.IsError {
+			t.Fatal(resultText(t, ok))
+		}
+		out := structured[jf.RecommendationsOutput](t, ok)
+		if out.TotalCount == nil || *out.TotalCount != 5 {
+			t.Errorf("expected total_count=5, got %v", out.TotalCount)
+		}
+	})
+
+	t.Run("movie_recs defaults limit to 8, honors category_limit, and notes cross-category repeats", func(t *testing.T) {
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":         "movie_recs",
+			"category_limit": 3,
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastParams.Get("ItemLimit") != "8" || lastParams.Get("CategoryLimit") != "3" {
+			t.Errorf("expected ItemLimit=8 CategoryLimit=3, got %v", lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "Shared Pick") }) {
+			t.Errorf("expected cross-category repeat note for Shared Pick, got %v", out.Notes)
+		}
+	})
+
+	t.Run("next_up resolves series_id, passes rewatching and cutoff_date, and trims overview", func(t *testing.T) {
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":      "next_up",
+			"series_id":   "Signal Fires",
+			"rewatching":  true,
+			"cutoff_date": "2026-01-15",
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastEndpoint != "/Shows/NextUp" || lastParams.Get("SeriesId") != "00000000000000000000000000000055" || lastParams.Get("EnableRewatching") != "true" || lastParams.Get("NextUpDateCutoff") != "2026-01-15" {
+			t.Errorf("unexpected next_up params: endpoint=%s params=%v", lastEndpoint, lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.Items == nil || len(*out.Items) != 1 || (*out.Items)[0].Overview != "" {
+			t.Errorf("expected compact next_up row without overview, got %+v", out.Items)
+		}
+	})
+
+	t.Run("recently_played pages with start_index and next_start_index", func(t *testing.T) {
+		res := callTool(t, mc, "", "jellyfin_recommendations", map[string]any{
+			"action":      "recently_played",
+			"start_index": 2,
+			"limit":       1,
+		})
+		if res.IsError {
+			t.Fatal(resultText(t, res))
+		}
+		if lastParams.Get("StartIndex") != "2" || lastParams.Get("Limit") != "1" {
+			t.Errorf("unexpected recently_played paging params: %v", lastParams)
+		}
+		out := structured[jf.RecommendationsOutput](t, res)
+		if out.NextStartIndex == nil || *out.NextStartIndex != 3 || (*out.Items)[0].Overview != "" {
+			t.Errorf("expected next_start_index=3 and empty overview, got %+v", out)
+		}
+	})
+}
+
+func TestBrowse_PipeNormalizationScopeNotesSortFieldsAndValidation(t *testing.T) {
+	t.Run("normalizes comma-separated genre/tags/official_rating to pipes, returns genres on multi-genre queries, and echoes OR scope", func(t *testing.T) {
+		var gotParams url.Values
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				if endpoint != "/Items" {
+					t.Errorf("unexpected endpoint %s", endpoint)
+				}
+				gotParams = maps.Clone(params)
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "m-1", "Name": "Crimson Harbor", "Type": "Movie", "Genres": []string{"Horror", "Comedy"}},
+						{"Id": "m-2", "Name": "Sunward Drift", "Type": "Movie", "Genres": []string{"Comedy"}},
+					},
+					"TotalRecordCount": 2,
+				}, dest)
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":            "Movie",
+			"genre":           "Horror, Comedy, horror",
+			"tags":            "cult, classic",
+			"official_rating": "PG-13, R",
+		})
+		out := structured[jf.ItemListOutput](t, res)
+		if gotParams.Get("Genres") != "Horror|Comedy" {
+			t.Errorf("Genres = %q, want Horror|Comedy", gotParams.Get("Genres"))
+		}
+		if gotParams.Get("Tags") != "cult|classic" {
+			t.Errorf("Tags = %q, want cult|classic", gotParams.Get("Tags"))
+		}
+		if gotParams.Get("OfficialRatings") != "PG-13|R" {
+			t.Errorf("OfficialRatings = %q, want PG-13|R", gotParams.Get("OfficialRatings"))
+		}
+		if !strings.Contains(gotParams.Get("Fields"), "Genres") {
+			t.Errorf("Fields = %q, want Genres included on multi-genre query", gotParams.Get("Fields"))
+		}
+		if len(out.Items) != 2 || !slices.Equal(out.Items[0].Genres, []string{"Horror", "Comedy"}) {
+			t.Errorf("items[0].genres = %v, want [Horror Comedy]", out.Items)
+		}
+		if !hasNote(out.Notes, "ANY listed genre (OR, not AND)") || !hasNote(out.Notes, "Scope: type=Movie, genre=Horror|Comedy") {
+			t.Errorf("notes = %v, want OR note and scope echo", out.Notes)
+		}
+	})
+
+	t.Run("states missing-episode IsMissing scope on Episode and untyped queries, and has_subtitles=false scope", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, _ url.Values, dest any) error {
+				return jsonInto(map[string]any{
+					"Items":            []map[string]any{{"Id": "ep-1", "Name": "Pilot", "Type": "Episode"}},
+					"TotalRecordCount": 42,
+				}, dest)
+			},
+		}
+		epOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"type": "Episode", "limit": 1}))
+		if !hasNote(epOut.Notes, "do not send IsMissing") || !hasNote(epOut.Notes, "library_stats") {
+			t.Errorf("Episode notes = %v, want IsMissing scope note", epOut.Notes)
+		}
+
+		untypedOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"has_subtitles": false}))
+		if !hasNote(untypedOut.Notes, "Untyped scope") || !hasNote(untypedOut.Notes, "no subtitle tracks in any language") {
+			t.Errorf("untyped + has_subtitles=false notes = %v, want untyped and subtitle scope notes", untypedOut.Notes)
+		}
+	})
+
+	t.Run("populates sort keys for DateCreated, PremiereDate, and PlayCount, and Recursive=true on Filters2", func(t *testing.T) {
+		var seenFields []string
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, params url.Values, dest any) error {
+				seenFields = append(seenFields, params.Get("Fields"))
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{{
+						"Id":           "m-1",
+						"Name":         "Crimson Harbor",
+						"Type":         "Movie",
+						"DateCreated":  "2026-04-10T12:00:00Z",
+						"PremiereDate": "2024-11-15T00:00:00Z",
+						"UserData":     map[string]any{"PlayCount": 0, "Played": false},
+					}},
+					"TotalRecordCount": 1,
+				}, dest)
+			},
+		}
+
+		dcOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"type": "Movie", "sort_by": "DateCreated"}))
+		if dcOut.Items[0].DateAdded != "2026-04-10" || !strings.Contains(seenFields[0], "DateCreated") {
+			t.Errorf("DateCreated sort: item=%+v fields=%q", dcOut.Items[0], seenFields[0])
+		}
+
+		pdOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"type": "Movie", "sort_by": "PremiereDate"}))
+		if pdOut.Items[0].PremiereDate != "2024-11-15" || !strings.Contains(seenFields[1], "PremiereDate") {
+			t.Errorf("PremiereDate sort: item=%+v fields=%q", pdOut.Items[0], seenFields[1])
+		}
+
+		pcOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"type": "Movie", "sort_by": "PlayCount"}))
+		if pcOut.Items[0].PlayCount == nil || *pcOut.Items[0].PlayCount != 0 || !hasNote(pcOut.Notes, "single user's play_count") {
+			t.Errorf("PlayCount sort: item=%+v notes=%v", pcOut.Items[0], pcOut.Notes)
+		}
+
+		lib := &languageLibrary{}
+		_ = structured[jf.ItemListOutput](t, callTool(t, lib.client("12.1.0"), "", "jellyfin_browse", map[string]any{"audio_languages": "fre", "type": "Episode"}))
+		if q := lib.requests["/Items/Filters2"]; len(q) != 1 || q[0].Get("Recursive") != "true" {
+			t.Errorf("Filters2 query = %v, want Recursive=true", q)
+		}
+	})
+
+	t.Run("validates premiere dates, min_community_rating bounds, and zero-match catalog hints", func(t *testing.T) {
+		var gotParams url.Values
+		mc := &mockClient{
+			getFunc: func(_ context.Context, _ string, params url.Values, dest any) error {
+				gotParams = maps.Clone(params)
+				return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+			},
+		}
+
+		for _, bad := range []struct {
+			args map[string]any
+			want string
+		}{
+			{map[string]any{"min_premiere_date": "1980s"}, "min_premiere_date must be a date"},
+			{map[string]any{"min_premiere_date": "2025-05-02", "max_premiere_date": "2025-05-01"}, "is later than max_premiere_date"},
+			{map[string]any{"min_community_rating": 11}, "between 0 and 10"},
+			{map[string]any{"min_community_rating": -0.5}, "between 0 and 10"},
+			{map[string]any{"genre": " , | "}, "genre has no values"},
+		} {
+			res := callTool(t, mc, "", "jellyfin_browse", bad.args)
+			if !res.IsError || !strings.Contains(resultText(t, res), bad.want) {
+				t.Errorf("%v: got isError=%v %q, want %q", bad.args, res.IsError, resultText(t, res), bad.want)
+			}
+		}
+
+		zeroOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":                 "Movie",
+			"studio":               "Studio Horizon",
+			"person":               "Elena Vance",
+			"min_premiere_date":    "2020-01-01",
+			"max_premiere_date":    "2020-01-01",
+			"min_community_rating": 7.75,
+			"limit":                900,
+		}))
+		if gotParams.Get("MinCommunityRating") != "7.75" {
+			t.Errorf("MinCommunityRating = %q, want unrounded 7.75", gotParams.Get("MinCommunityRating"))
+		}
+		if gotParams.Get("MinPremiereDate") != "2020-01-01T00:00:00Z" || gotParams.Get("MaxPremiereDate") != "2020-01-01T23:59:59Z" {
+			t.Errorf("premiere window = %q..%q", gotParams.Get("MinPremiereDate"), gotParams.Get("MaxPremiereDate"))
+		}
+		if !hasNote(zeroOut.Notes, "type='Studio'") || !hasNote(zeroOut.Notes, "type='Person'") || !hasNote(zeroOut.Notes, "clamped from 900 to 500") {
+			t.Errorf("zero-match notes = %v", zeroOut.Notes)
+		}
+	})
+}
+
+func TestBrowse_ExtendedFiltersDateGroupingZeroHintsAndSearchTypedZeroNote(t *testing.T) {
+	var lastItemsParams url.Values
+	mc := &mockClient{
+		getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+			switch endpoint {
+			case "/Artists":
+				if params.Get("searchTerm") == "Sample Quartet" {
+					return jsonInto(map[string]any{"Items": []map[string]any{
+						{"Id": "aaaa1111aaaa1111aaaa1111aaaa1111", "Name": "Sample Quartet"},
+					}}, dest)
+				}
+				return jsonInto(map[string]any{"Items": []map[string]any{}}, dest)
+			case "/Items/Filters2":
+				if params.Get("ParentId") == "empty-genres-lib" {
+					return jsonInto(map[string]any{"Genres": []string{}, "Tags": []string{}}, dest)
+				}
+				return jsonInto(map[string]any{
+					"Genres": []string{"Science Fiction", "Drama"},
+					"Tags":   []string{"4k-remaster", "festival"},
+				}, dest)
+			case "/Library/VirtualFolders":
+				return jsonInto([]map[string]any{
+					{"Name": "EmptyLib", "ItemId": "empty-genres-lib"},
+				}, dest)
+			case "/Genres":
+				return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+			case "/Items":
+				lastItemsParams = maps.Clone(params)
+				if params.Get("Genres") != "" || params.Get("Tags") != "" || params.Get("searchTerm") != "" {
+					return jsonInto(map[string]any{"Items": []map[string]any{}, "TotalRecordCount": 0}, dest)
+				}
+				if params.Get("IncludeItemTypes") == "Series" {
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{
+								"Id":     "series-1",
+								"Name":   "Signal Fires",
+								"Type":   "Series",
+								"Status": "Continuing",
+								"UserData": map[string]any{
+									"Played":            false,
+									"PlayedPercentage":  50.0,
+									"UnplayedItemCount": 3,
+								},
+							},
+						},
+						"TotalRecordCount": 1,
+					}, dest)
+				}
+				if params.Get("IncludeItemTypes") == "Episode" {
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{"Id": "ep-1", "Name": "Pilot", "Type": "Episode", "SeriesId": "s-1", "SeriesName": "Signal Fires", "DateCreated": "2026-03-10T12:00:00Z", "LocationType": "Virtual"},
+						},
+						"TotalRecordCount": 1,
+					}, dest)
+				}
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{
+						{
+							"Id":              "m-1",
+							"Name":            "Alpha Harbor",
+							"Type":            "Movie",
+							"CriticRating":    94.0,
+							"CommunityRating": 8.8,
+							"DateCreated":     "2026-03-10T12:00:00Z",
+							"UserData":        map[string]any{"Likes": true},
+						},
+						{
+							"Id":              "m-2",
+							"Name":            "Beta Harbor",
+							"Type":            "Movie",
+							"CriticRating":    72.0,
+							"CommunityRating": 9.5,
+							"DateCreated":     "2026-03-12T12:00:00Z",
+						},
+					},
+					"TotalRecordCount": 2,
+				}, dest)
+			}
+			return nil
+		},
+	}
+
+	t.Run("pass-through filters, artist lookup, person_types, min_resolution, critic_rating, liked, series_status, and is_missing", func(t *testing.T) {
+		out := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":                "Movie",
+			"name_starts_with":    "Al",
+			"person":              "Avery Vance",
+			"person_types":        "Director",
+			"is_liked":            true,
+			"is_resumable":        true,
+			"has_tmdb_id":         false,
+			"has_imdb_id":         true,
+			"has_overview":        false,
+			"min_critic_rating":   80,
+			"max_official_rating": "PG-13",
+			"min_resolution":      "1080p",
+			"sort_by":             "CriticRating",
+		}))
+		for k, want := range map[string]string{
+			"EnableImages":      "false",
+			"NameStartsWith":    "Al",
+			"Person":            "Avery Vance",
+			"PersonTypes":       "Director",
+			"Filters":           "Likes,IsResumable",
+			"HasTmdbId":         "false",
+			"HasImdbId":         "true",
+			"HasOverview":       "false",
+			"MinCriticRating":   "80",
+			"MaxOfficialRating": "PG-13",
+			"MinWidth":          "1400",
+			"SortBy":            "CriticRating",
+		} {
+			if got := lastItemsParams.Get(k); got != want {
+				t.Errorf("param %s = %q, want %q", k, got, want)
+			}
+		}
+		if len(out.Items) == 0 || out.Items[0].CriticRating != 94 || out.Items[0].Liked == nil || !*out.Items[0].Liked {
+			t.Errorf("unexpected movie item fields: %+v", out.Items)
+		}
+
+		_ = structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":   "Audio",
+			"artist": "Sample Quartet",
+		}))
+		if got := lastItemsParams.Get("ArtistIds"); got != "aaaa1111aaaa1111aaaa1111aaaa1111" {
+			t.Errorf("ArtistIds = %q", got)
+		}
+
+		sOut := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"series_status": "continuing",
+			"is_played":     false,
+		}))
+		if lastItemsParams.Get("SeriesStatus") != "Continuing" || len(sOut.Items) != 1 || sOut.Items[0].Status != "Continuing" || sOut.Items[0].UnplayedCount == nil || *sOut.Items[0].UnplayedCount != 3 || sOut.Items[0].Progress != "" {
+			t.Errorf("series browse = %+v (params=%v)", sOut.Items, lastItemsParams)
+		}
+		if !hasNote(sOut.Notes, "partially watched shows") {
+			t.Errorf("missing partial-series played note: %v", sOut.Notes)
+		}
+	})
+
+	t.Run("date-created window supports custom sort_by in memory and group_by_series", func(t *testing.T) {
+		sorted := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":             "Movie",
+			"min_date_created": "2026-03-01",
+			"sort_by":          "CommunityRating",
+			"sort_order":       "Descending",
+		}))
+		if len(sorted.Items) != 2 || sorted.Items[0].ID != "m-2" {
+			t.Errorf("expected m-2 (rating 9.5) first on in-memory CommunityRating sort, got %+v", sorted.Items)
+		}
+
+		grouped := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{
+			"type":             "Episode",
+			"group_by_series":  true,
+			"min_date_created": "2026-03-01",
+			"is_missing":       true,
+		}))
+		if lastItemsParams.Get("IsMissing") != "true" || len(grouped.Items) != 1 || grouped.Items[0].Name != "Signal Fires" {
+			t.Errorf("group_by_series + min_date_created + is_missing = %+v (params=%v)", grouped, lastItemsParams)
+		}
+	})
+
+	t.Run("zero-match genre/tags list Filters2 values or untagged note, validation rejects bad enums, and search typed 0-hit prompts retry without type", func(t *testing.T) {
+		zGenre := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"genre": "Sci-Fi", "tags": "hdr"}))
+		if !hasNote(zGenre.Notes, "Science Fiction, Drama") || !hasNote(zGenre.Notes, "4k-remaster, festival") {
+			t.Errorf("expected Filters2 genres and tags in zero-match notes, got: %v", zGenre.Notes)
+		}
+
+		zUntagged := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_browse", map[string]any{"parent_id": "EmptyLib", "genre": "Sci-Fi"}))
+		if !hasNote(zUntagged.Notes, "No items in this scope have genre tags assigned") {
+			t.Errorf("expected untagged library genre note, got: %v", zUntagged.Notes)
+		}
+
+		for _, bad := range []map[string]any{
+			{"type": "MadeUpType"},
+			{"sort_by": "MadeUpSort"},
+			{"sort_order": "Diagonal"},
+			{"min_critic_rating": 120},
+			{"person": "0123456789abcdef0123456789abcdef,Avery Vance"},
+			{"person_types": "Director"},
+			{"series_status": "Hiatus"},
+			{"is_resumable": false},
+		} {
+			res := callTool(t, mc, "", "jellyfin_browse", bad)
+			if !res.IsError {
+				t.Errorf("expected IsError=true for %v, got: %s", bad, resultText(t, res))
+			}
+		}
+
+		sTyped := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{"query": "Signal Fires", "type": "Movie"}))
+		if !hasNote(sTyped.Notes, "retry without type") {
+			t.Errorf("expected retry-without-type note on 0-hit typed search, got: %v", sTyped.Notes)
+		}
+
+		sGenre := structured[jf.ItemListOutput](t, callTool(t, mc, "", "jellyfin_search", map[string]any{"type": "Genre"}))
+		if !hasNote(sGenre.Notes, "no items in this scope have genre tags assigned") {
+			t.Errorf("expected untagged-genre note on 0-hit Genre search, got: %v", sGenre.Notes)
+		}
+
+		// type='Genre,Movie' scopes /Genres by IncludeItemTypes=Movie.
+		var gotGenreItemTypes string
+		var gotBrowseArtistIDs, gotBrowseTypes string
+		sMC := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				switch endpoint {
+				case "/Genres":
+					gotGenreItemTypes = params.Get("IncludeItemTypes")
+					return jsonInto(map[string]any{
+						"Items":            []map[string]any{{"Id": "g-thriller", "Name": "Thriller", "Type": "Genre"}},
+						"TotalRecordCount": 1,
+					}, dest)
+				case "/Artists":
+					return jsonInto(map[string]any{
+						"Items":            []map[string]any{{"Id": "0123456789abcdef0123456789abcdef", "Name": "Cinder Harbor", "Type": "MusicArtist"}},
+						"TotalRecordCount": 1,
+					}, dest)
+				case "/Items":
+					gotBrowseArtistIDs = params.Get("ArtistIds")
+					gotBrowseTypes = params.Get("IncludeItemTypes")
+					return jsonInto(map[string]any{
+						"Items":            []map[string]any{{"Id": "alb-1", "Name": "Open Road", "Type": "MusicAlbum"}},
+						"TotalRecordCount": 1,
+					}, dest)
+				default:
+					return jsonInto(map[string]any{"Items": []any{}, "TotalRecordCount": 0}, dest)
+				}
+			},
+		}
+		gmOut := structured[jf.ItemListOutput](t, callTool(t, sMC, "find-media", "jellyfin_search", map[string]any{"type": "Genre,Movie"}))
+		if gotGenreItemTypes != "Movie" || gmOut.Shown != 1 || !strings.Contains(gmOut.ActionScope, "Genre (items=Movie)") {
+			t.Errorf("expected Genre,Movie IncludeItemTypes=Movie, got param=%q scope=%q shown=%d", gotGenreItemTypes, gmOut.ActionScope, gmOut.Shown)
+		}
+		albOut := structured[jf.ItemListOutput](t, callTool(t, sMC, "find-media", "jellyfin_browse", map[string]any{"artist": "Cinder Harbor", "type": "MusicAlbum"}))
+		if gotBrowseArtistIDs != "0123456789abcdef0123456789abcdef" || gotBrowseTypes != "MusicAlbum" || albOut.Shown != 1 {
+			t.Errorf("expected browse artist+MusicAlbum resolution, got artistIDs=%q types=%q shown=%d", gotBrowseArtistIDs, gotBrowseTypes, albOut.Shown)
+		}
+	})
 }

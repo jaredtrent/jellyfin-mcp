@@ -24,7 +24,7 @@ Each user has a SyncPlay access level, stored in the user policy as `SyncPlayAcc
 | Allow user to join groups | JoinGroups | Can join existing groups but cannot create one |
 | Disabled for this user | None | Cannot use SyncPlay; the web client hides the SyncPlay button |
 
-To change the level, open Dashboard > Users, select the user, set SyncPlay access on the Profile tab, and save. The `jellyfin_users` tool of this server does not show or change this setting.
+`jellyfin_users action=get` reports each account's `sync_play_access`, along with `allowed_tags` and `block_unrated_items`. Change the level with `jellyfin_users action=update_policy user_id=<username-or-id> policy={"SyncPlayAccess": "CreateAndJoinGroups"}` (or `"JoinGroups"` or `"None"`), or on the user's Profile tab in Dashboard > Users.
 
 ## Create and Join a Group in the Web Client
 
@@ -56,8 +56,8 @@ Every member must be able to see every item in the group's queue. The item's lib
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| No SyncPlay button | SyncPlay access is Disabled for this user, or the client does not support SyncPlay | Set SyncPlay access on the user's Profile tab, or use a supported client |
-| "Permission required to create a group." or "No groups available" | The user can only join, and no group exists yet | Have a user with create access start the group, or raise this user's access |
+| No SyncPlay button | `SyncPlayAccess` is `None`, or the client doesn't support SyncPlay | Set `SyncPlayAccess` with `jellyfin_users action=update_policy` (or on the user's Profile tab), or use a supported client |
+| "Permission required to create a group." or "No groups available" | The user has `JoinGroups` access, and no group exists yet | Have a user with `CreateAndJoinGroups` start the group, or raise this user's `SyncPlayAccess` with `jellyfin_users action=update_policy` |
 | A group is missing from the list, or "Access to this content is restricted." | The user cannot see an item in the group's queue | Give the user access to that library, or adjust their parental controls |
 | "Failed to join group because it does not exist." | The group closed; Jellyfin removes a group when its last member leaves | Create a new group |
 | Everyone stays paused after a join, a seek, or a new item | A member is still loading or has stalled | Wait, press play to start without that member (twice if the group was paused), or ask them to choose Stop local playback or leave; lower their streaming quality if they buffer often |

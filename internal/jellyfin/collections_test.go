@@ -92,8 +92,8 @@ func TestFetchItemDetails(t *testing.T) {
 		if item.IncludedInCollections != nil {
 			t.Errorf("IncludedInCollections = %v, want nil", *item.IncludedInCollections)
 		}
-		if len(item.Notes) != 0 {
-			t.Errorf("Notes = %v, want none", item.Notes)
+		if len(item.Notes) != 1 || !strings.Contains(item.Notes[0], "Jellyfin 12.0 or later") {
+			t.Errorf("Notes = %v, want Jellyfin 12.0 note", item.Notes)
 		}
 	})
 

@@ -24,8 +24,14 @@ type LogEntry struct {
 // found wherever it sits in the first logLevelWithin bytes, and the time is
 // read only from the default layout.
 var (
-	logLevel = regexp.MustCompile(`\[(VRB|DBG|INF|WRN|ERR|FTL)\]`)
-	logTime  = regexp.MustCompile(`^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? [+-]\d\d:\d\d)\]`)
+	logLevel       = regexp.MustCompile(`\[(VRB|DBG|INF|WRN|ERR|FTL)\]`)
+	logTime        = regexp.MustCompile(`^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? [+-]\d\d:\d\d)\]`)
+	logLogger      = regexp.MustCompile(`\[(VRB|DBG|INF|WRN|ERR|FTL)\]\s*(?:\[\d+\]\s*)?([^:\s]+):`)
+	reQuerySecret  = regexp.MustCompile(`(?i)\b(api_key|apikey|token|access_token|password|passwd|secret)=([^&\s"'<>]+)`)
+	reHeaderSecret = regexp.MustCompile(`(?i)(X-Emby-Token|X-MediaBrowser-Token)\s*:\s*([^\s"',;]+)`)
+	reAuthToken    = regexp.MustCompile(`(?i)(Token\s*=\s*")([^"]+)(")`)
+	reBearerSecret = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s"',;]+)`)
+	reURLUserinfo  = regexp.MustCompile(`(?i)(https?://[^/\s:@]+:)([^@\s/]+)(@)`)
 )
 
 const (
@@ -107,4 +113,64 @@ func (e LogEntry) Message() string {
 		return e.Header
 	}
 	return e.Header + " " + strings.TrimSpace(e.Detail[0])
+}
+
+// Logger returns the logger/source name from a default-template header (such
+// as "Api.ExceptionMiddleware"), or "unknown" when no logger name is present.
+func (e LogEntry) Logger() string {
+	if m := logLogger.FindStringSubmatch(e.Header); m != nil && m[2] != "" {
+		return m[2]
+	}
+	return "unknown"
+}
+
+// RedactLogCredentials masks API keys, tokens, passwords, and URL userinfo in
+// log lines or activity overviews and returns the redacted text along with the
+// number of credential values redacted.
+func RedactLogCredentials(s string) (string, int) {
+	if s == "" {
+		return "", 0
+	}
+	count := 0
+	s = reQuerySecret.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reQuerySecret.FindStringSubmatch(m)
+		if len(sub) < 3 || sub[2] == "[REDACTED]" {
+			return m
+		}
+		count++
+		return sub[1] + "=[REDACTED]"
+	})
+	s = reHeaderSecret.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reHeaderSecret.FindStringSubmatch(m)
+		if len(sub) < 3 || sub[2] == "[REDACTED]" {
+			return m
+		}
+		count++
+		return sub[1] + ": [REDACTED]"
+	})
+	s = reAuthToken.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reAuthToken.FindStringSubmatch(m)
+		if len(sub) < 4 || sub[2] == "[REDACTED]" {
+			return m
+		}
+		count++
+		return sub[1] + "[REDACTED]" + sub[3]
+	})
+	s = reBearerSecret.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reBearerSecret.FindStringSubmatch(m)
+		if len(sub) < 3 || sub[2] == "[REDACTED]" {
+			return m
+		}
+		count++
+		return sub[1] + "[REDACTED]"
+	})
+	s = reURLUserinfo.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reURLUserinfo.FindStringSubmatch(m)
+		if len(sub) < 4 || sub[2] == "[REDACTED]" {
+			return m
+		}
+		count++
+		return sub[1] + "[REDACTED]" + sub[3]
+	})
+	return s, count
 }

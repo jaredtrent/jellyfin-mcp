@@ -9,7 +9,7 @@ jellyfin-mcp connects an AI assistant to your [Jellyfin](https://jellyfin.org) s
 
 Ask for anything you'd otherwise click through Jellyfin to find or do. For example, the assistant can recommend a film you haven't seen for tonight, start the next episode on the living room TV, fix a poster that matched the wrong movie, find subtitles for a new download, or read the logs to work out why a stream keeps buffering. Anything that changes your server, such as a delete or a restart, waits for your confirmation.
 
-It works with Claude Desktop, Claude Code, and other MCP clients, through 31 tools, 13 live resources, and 19 guided workflows.
+It works with Claude Desktop, Claude Code, Open WebUI, and other MCP clients, through 25 tools, 13 live resources, and 19 guided workflows.
 
 jellyfin-mcp is a fan project. It isn't associated with the Jellyfin project or its team.
 
@@ -37,10 +37,10 @@ Eleven reference guides give the assistant checked answers on Jellyfin setup and
 
 ### Safety Controls
 
-- **Read-only mode**: `--read-only` registers only the tools that read.
-- **No destructive actions**: `--disable-destructive` refuses deletes, removals, restores, uninstalls, restarts, shutdowns, revocations, cancellations, version merges and splits, and password, policy, trigger, and whole-configuration changes, while every other action keeps working.
-- **Toolset scoping**: `--toolsets` exposes only the tool groups you name.
-- **Confirmation**: A destructive action confirms with you before it runs. A client that supports MCP form elicitation shows a confirmation form. Any other client receives a warning that the assistant presents, and the assistant repeats the call with `confirm=true` only after you agree. On a client older than MCP 2026-07-28, a form left unanswered for 10 minutes expires, and nothing is done. The assistant is also instructed to ask before any other write.
+- **Read-only mode**: `--read-only` exposes only read-only tools and the read actions of mixed tools.
+- **No destructive actions**: `--disable-destructive` refuses deletes, removals, metadata or image replacements, restores, plugin disables and uninstalls, restarts, shutdowns, revocations, cancellations, version merges and splits, Quick Connect authorizations, API key creation, and password, policy, trigger, and configuration changes, while every other action keeps working.
+- **Toolset scoping**: `--toolsets` (and `/mcp?toolsets=...` over HTTP) exposes only the tool groups you name.
+- **Confirmation**: Destructive and high-impact changes confirm with you before they run. A client that supports MCP form elicitation shows a confirmation form. Any other client receives a warning that the assistant presents, and the assistant repeats the call with `confirm=true` only after you agree. On a client older than MCP 2026-07-28, a form left unanswered for 10 minutes expires, and nothing is done. The assistant is also instructed to ask before any other write.
 - **HTTP authentication**: The HTTP transport requires a bearer token whenever it listens beyond localhost.
 
 ### Prompts
@@ -170,6 +170,17 @@ Add the server to `~/.config/opencode/opencode.json`, or to `opencode.json` in t
 
 To run with Go instead of an installed binary, set `"command": ["go", "run", "github.com/jaredtrent/jellyfin-mcp@latest"]`.
 
+#### Open WebUI
+
+Start `jellyfin-mcp` in HTTP mode ([Transport](#transport) or [Docker](#docker)), then connect Open WebUI 0.6.31 or later directly over Streamable HTTP:
+
+1. Open Admin Panel > Settings > Tools > Integrations, and select + next to External Tool Servers.
+2. Switch **Type** from `OpenAPI` to `MCP Streamable HTTP`.
+3. Set **URL** to `http://YOUR_HOST:8080/mcp` (or a scoped URL such as `http://YOUR_HOST:8080/mcp?toolsets=find-media`), set **Auth** to `Bearer` with your token, and save.
+4. Turn on the server per chat under Integrations > Tools, or attach scoped URLs to presets in Workspace > Models.
+
+All 25 tools use ~8,450 context tokens. For smaller local models, raise `num_ctx` to at least `16384` and scope connections with `?toolsets=...` (for example, `find-media` uses ~3,600 tokens) instead of turning on Open WebUI's client-side Tool Search.
+
 #### MetaMCP
 
 MetaMCP runs in Docker with `npx` installed, so the npm package runs the server over stdio with no HTTP setup:
@@ -196,7 +207,7 @@ With flags:
   "mcpServers": {
     "jellyfin-mcp": {
       "command": "npx",
-      "args": ["-y", "@jaredtrent/jellyfin-mcp", "--read-only", "--toolsets", "discovery,media,playback"],
+      "args": ["-y", "@jaredtrent/jellyfin-mcp", "--toolsets", "find-media,monitor-media"],
       "env": {
         "JELLYFIN_URL": "http://YOUR_SERVER:8096",
         "JELLYFIN_API_KEY": "your_api_key"
@@ -226,12 +237,12 @@ jellyfin-mcp speaks both MCP transports. Use the one your client requires.
 
 | Transport | Flag | When to use it |
 |-----------|------|----------------|
-| stdio | none, the default | Claude Desktop, Claude Code, and most clients that launch a local process |
-| Streamable HTTP | `--http` | MetaMCP in HTTP mode, or any client that connects to a URL |
+| stdio | none, the default | Claude Desktop, Claude Code, OpenCode, and most clients that launch a local process |
+| Streamable HTTP | `--http` | Open WebUI, MetaMCP in HTTP mode, or any client that connects to a URL |
 
 Over **stdio**, the client starts `jellyfin-mcp` as a subprocess and talks to it on standard input and output. It needs no network setup and works with most clients.
 
-Over **Streamable HTTP**, the server listens on an HTTP endpoint at `/mcp` that streams in both directions. Use it when the client can't run a local process, or when the server runs on a different machine from the client.
+Over **Streamable HTTP**, the server listens on an HTTP endpoint at `/mcp` that streams in both directions. Use it when the client can't run a local process, or when the server runs on a different machine from the client. Clients can also append `?toolsets=find-media,...` and `?read_only=true` to `/mcp` to narrow the tools exposed on a connection without running separate server processes (see [Toolsets](#toolsets)).
 
 ```sh
 # Start in HTTP mode on localhost
@@ -261,7 +272,7 @@ A bearer token is required when the server binds an address other than localhost
 **stdio in Docker**: For a client that launches the server as a subprocess, override the entrypoint so it runs with no arguments:
 
 ```sh
-docker run -i --rm \
+docker run -i --rm --no-healthcheck \
   -e JELLYFIN_URL=http://YOUR_SERVER:8096 \
   -e JELLYFIN_API_KEY=your_api_key \
   --entrypoint /usr/local/bin/jellyfin-mcp \
@@ -277,8 +288,8 @@ Image tags: `latest` is the newest release, a release also gets its full version
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--toolsets` | Comma-separated toolset groups to register | all |
-| `--read-only` | Register only the tools that read; no writes, deletes, or other changes | off |
-| `--disable-destructive` | Refuse destructive actions (deletes, removals, restores, uninstalls, restarts, shutdowns, revocations, cancellations, version merges and splits, and password, policy, trigger, and whole-configuration changes) and allow every other write | off |
+| `--read-only` | Expose only read-only tools and the read actions of mixed tools; no writes, deletes, or other changes | off |
+| `--disable-destructive` | Refuse destructive actions (deletes, removals, metadata or image replacements, restores, plugin disables and uninstalls, restarts, shutdowns, revocations, cancellations, version merges and splits, Quick Connect authorizations, API key creation, and password, policy, trigger, and configuration changes) and allow every other write | off |
 | `--http` | Serve Streamable HTTP instead of stdio | off |
 | `--addr` | HTTP listen address | `127.0.0.1:8080` |
 | `--http-token` | Bearer token for HTTP authentication, required when listening beyond localhost. The `HTTP_TOKEN` environment variable supplies it instead. | none |
@@ -295,35 +306,38 @@ Image tags: `latest` is the newest release, a release also gets its full version
 
 ### Toolsets
 
-The 31 tools form eight groups. Registering only the groups you need, with `--toolsets discovery,media,...`, keeps the assistant's context small and its attention on the task. By default every group is registered.
+The 25 tools form eight `<verb>-<noun>` groups (~8,450 context tokens in total, including ~650 tokens of server instructions). Groups starting with `find-` or `monitor-` are strictly read-only; the rest include writes. Legacy group names (`discovery`, `media`, `user`, `playback`, `content`, `analytics`, `admin`, `manage-server`, `livetv`) still work as aliases.
 
-| Toolset | Tools | Covers |
-|---------|-------|--------|
-| `discovery` | 7 | Search, browse, recommendations, item details, download links |
-| `media` | 3 | TV shows, music, people |
-| `user` | 3 | Favorites, playlists, collections |
-| `playback` | 3 | Sessions, playback control, starting playback |
-| `admin` | 8 | System, users, libraries, tasks, plugins, devices, server configuration |
-| `content` | 4 | Metadata, subtitles, images, video versions |
-| `livetv` | 2 | Channels, guide, recordings, DVR |
-| `analytics` | 1 | Statistics, codec and resolution reports, duplicates |
+| Toolset | Mode | Tools | Tokens | Covers |
+|---------|------|-------|--------|--------|
+| `find-media` | Read-only | 14 | ~3,000 | Search, browse, item details, recommendations, TV and music, catalog reports, and read-only views of playlists, metadata, subtitles, and images |
+| `monitor-media` | Read-only | 2 | ~550 | Watch history, household play stats, and active sessions |
+| `monitor-server` | Read-only | 7 | ~1,400 | System health, storage, logs, activity, sessions, and read-only views of settings, tasks, backups, users, devices, plugins, and folders |
+| `my-media` | Read + Write | 2 | ~650 | Favorites, ratings, played state, and playlists |
+| `control-playback` | Read + Write | 2 | ~520 | Active sessions, starting playback, and remote playback control |
+| `manage-media` | Read + Write | 5 | ~1,800 | Collections, metadata, video versions, subtitles, images, and library scans or refreshes |
+| `admin-server` | Read + Write | 6 | ~2,250 | System info, users, library folders and item deletion, plugins, devices, API keys, tasks, backups, server settings, and power |
+| `live-tv` | Read + Write | 1 | ~300 | Channels, guide, tuners, recordings, and DVR timers |
 
-For a search-and-play setup, start with `--toolsets discovery,media,playback`. Add `user` for playlists and collections, or `admin` for server maintenance. See [tools](internal/server/tools) for every tool with its description.
+Combine only the groups each role needs, such as `--toolsets find-media,control-playback` (~4,150 tokens with instructions) to browse and play. Over `--http`, append `?toolsets=...` and `?read_only=true` to `/mcp` to narrow a connection on the fly (query parameters can only narrow, never widen, the server's startup flags, and invalid query values return `400`). See [tools](internal/server/tools) for every tool with its description.
 
 ### Access Control Examples
 
 ```sh
-# Casual use: search, browse, and play only (13 tools: discovery, media, and playback)
-jellyfin-mcp --toolsets discovery,media,playback
+# Read-only discovery and catalog reports
+jellyfin-mcp --toolsets find-media
 
-# Shared family server: allow playlists and favorites, block all admin operations
-jellyfin-mcp --toolsets discovery,media,user,playback
+# Shared household setup: browse, play, and manage favorites and playlists
+jellyfin-mcp --toolsets find-media,my-media,control-playback
 
-# Full access, but refuse deletes and restarts
+# Library curation without server or user administration
+jellyfin-mcp --toolsets find-media,manage-media
+
+# Read-only server health and watch-history monitoring
+jellyfin-mcp --toolsets monitor-server,monitor-media
+
+# Full access, refusing deletes, replacements, and restarts
 jellyfin-mcp --disable-destructive
-
-# Monitoring and analytics only: no writes at all
-jellyfin-mcp --read-only --toolsets discovery,analytics
 ```
 
 ## MCP Capabilities

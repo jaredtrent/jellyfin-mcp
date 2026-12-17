@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -117,7 +119,7 @@ func TestSystemInfo_Info(t *testing.T) {
 // against the same payload here.
 func TestServerInfoResource_OmitsObsoleteFields(t *testing.T) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "0.1"}, nil)
-	resources.RegisterResources(srv, systemInfoClient())
+	resources.RegisterResources(srv, systemInfoClient(), nil)
 	ct, st := newTransports()
 	if _, err := srv.Connect(t.Context(), st, nil); err != nil {
 		t.Fatal("server connect:", err)
@@ -183,29 +185,186 @@ func TestSystemInfo_Storage_ReportsStorageError(t *testing.T) {
 	}
 }
 
-func TestSystemInfo_Whoami(t *testing.T) {
+func TestSystemInfo_Storage_GroupsByDeviceLabelsFoldersAndFormatsUnits(t *testing.T) {
+	const (
+		poolFree   = int64(1_600_000_000_000)
+		configUsed = int64(80_000_000_000)
+		cacheUsed  = int64(2_000_000_000)
+		mediaFree  = int64(12_000_000_000_000)
+		mediaUsed  = int64(11_000_000_000_000)
+	)
 	mc := &mockClient{
 		getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
-			if strings.Contains(endpoint, "/Users/") {
-				return jsonInto(map[string]any{
-					"Name": "admin",
-					"Id":   "test-user-id",
-					"Policy": map[string]any{
-						"IsAdministrator": true,
-					},
-				}, dest)
+			if endpoint != "/System/Info/Storage" {
+				return nil
 			}
-			return nil
+			return jsonInto(map[string]any{
+				"ProgramDataFolder":      map[string]any{"Path": "/srv/config", "DeviceId": "/srv/config", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": configUsed},
+				"WebFolder":              map[string]any{"Path": "/srv/web", "DeviceId": "/srv/config", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": configUsed},
+				"ImageCacheFolder":       map[string]any{"Path": "/srv/cache/images", "DeviceId": nil, "StorageType": nil, "FreeSpace": -1, "UsedSpace": -1},
+				"CacheFolder":            map[string]any{"Path": "/srv/cache", "DeviceId": "/srv/cache", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": cacheUsed},
+				"LogFolder":              map[string]any{"Path": "/srv/config/log", "DeviceId": "/srv/config", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": configUsed},
+				"InternalMetadataFolder": map[string]any{"Path": "/srv/config/metadata", "DeviceId": "/srv/config", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": configUsed},
+				"TranscodingTempFolder":  map[string]any{"Path": "/srv/cache/transcodes", "DeviceId": "/srv/cache", "StorageType": "Fixed", "FreeSpace": poolFree, "UsedSpace": cacheUsed},
+				"Libraries": []map[string]any{
+					{
+						"Name": "Movies",
+						"Folders": []map[string]any{
+							{"Path": "/mnt/media/movies", "DeviceId": "/mnt/media", "StorageType": "Fixed", "FreeSpace": mediaFree, "UsedSpace": mediaUsed},
+						},
+					},
+					{
+						"Name": "Shows",
+						"Folders": []map[string]any{
+							{"Path": "/mnt/media/shows", "DeviceId": "/mnt/media", "StorageType": "Fixed", "FreeSpace": mediaFree, "UsedSpace": mediaUsed},
+						},
+					},
+				},
+			}, dest)
 		},
 	}
 
-	result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{
-		"action": "whoami",
-	})
-
+	result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "storage"})
 	text := resultText(t, result)
-	if !strings.Contains(text, "admin") {
-		t.Errorf("expected username in result, got: %s", text)
+	if result.IsError {
+		t.Fatalf("unexpected error: %s", text)
+	}
+	out := structured[jf.SystemInfoOutput](t, result)
+	if out.ActionScope != "Storage (3 filesystem mounts, sorted by lowest free space)" {
+		t.Fatalf("unexpected ActionScope in storage output: %q", out.ActionScope)
+	}
+	if out.StorageMounts == nil || len(*out.StorageMounts) != 3 {
+		t.Fatalf("got %v mounts, want 3", out.StorageMounts)
+	}
+	mounts := *out.StorageMounts
+	// Lowest free space comes first, with higher used space breaking ties.
+	if mounts[0].DeviceID != "/srv/config" || mounts[1].DeviceID != "/srv/cache" || mounts[2].DeviceID != "/mnt/media" {
+		t.Errorf("mount order = [%v, %v, %v], want [/srv/config, /srv/cache, /mnt/media]", mounts[0].DeviceID, mounts[1].DeviceID, mounts[2].DeviceID)
+	}
+	if !mounts[0].SharedPoolFree || !mounts[1].SharedPoolFree {
+		t.Errorf("expected shared_pool_free=true on tied pool mounts: %+v, %+v", mounts[0], mounts[1])
+	}
+	if mounts[2].SharedPoolFree {
+		t.Errorf("unexpected shared_pool_free on distinct media mount: %+v", mounts[2])
+	}
+	if mounts[2].Free != "12.00 TB (10.91 TiB)" || mounts[2].Used != "11.00 TB (10.00 TiB)" || mounts[2].Total != "23.00 TB (20.92 TiB)" || mounts[2].UsedPercent == nil || *mounts[2].UsedPercent != 47.8 {
+		t.Errorf("unexpected media mount capacity fields: %+v", mounts[2])
+	}
+	configJSON, _ := json.Marshal(mounts[0].Folders)
+	for _, want := range []string{`"role":"program_data"`, `"role":"web"`, `"role":"logs"`, `"role":"metadata"`} {
+		if !strings.Contains(string(configJSON), want) {
+			t.Errorf("config mount folders missing %s: %s", want, configJSON)
+		}
+	}
+	note := strings.Join(out.Notes, " ")
+	for _, want := range []string{"filesystem-level totals", "shared_pool_free=true", "/srv/cache/images (image_cache)", "jellyfin_analytics"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("note missing %q:\n%s", want, note)
+		}
+	}
+
+	// Verify health_check uses the same folder list and ignores uncreated (-1) folders.
+	hcMc := &mockClient{
+		getFunc: func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			switch endpoint {
+			case "/System/Info":
+				return jsonInto(systemInfoPayload("12.1.0"), dest)
+			case "/System/Logs":
+				return jsonInto([]map[string]any{{"Name": "log_20260102.log", "DateModified": "2026-01-02T00:00:00Z"}}, dest)
+			case "/Backup":
+				return jsonInto([]map[string]any{{"DateCreated": time.Now().UTC().Format(time.RFC3339), "ServerVersion": "12.1.0"}}, dest)
+			case "/System/Info/Storage":
+				return mc.getFunc(ctx, endpoint, params, dest)
+			}
+			return nil
+		},
+		getRawFunc: func(context.Context, string, url.Values) (string, error) {
+			return "[2026-01-02 00:00:00.000 +00:00] [INF] [1] Main: Startup complete\n", nil
+		},
+	}
+	hcReport := healthCheckReport(t, resultText(t, callTool(t, hcMc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+	if hcReport["status"] != "ok" {
+		t.Errorf("health_check status = %v, want ok when uncreated folder has FreeSpace=-1", hcReport["status"])
+	}
+}
+
+func TestSystemInfo_Whoami(t *testing.T) {
+	tests := []struct {
+		name             string
+		policy           map[string]any
+		wantUnrestricted bool
+		wantMax          *int
+		wantSub          *int
+	}{
+		{
+			name: "null MaxParentalRating reports unrestricted",
+			policy: map[string]any{
+				"IsAdministrator":      true,
+				"MaxParentalRating":    nil,
+				"MaxParentalSubRating": nil,
+			},
+			wantUnrestricted: true,
+		},
+		{
+			name: "explicit zero MaxParentalRating stays 0 with sub-rating",
+			policy: map[string]any{
+				"IsAdministrator":      false,
+				"MaxParentalRating":    0,
+				"MaxParentalSubRating": 2,
+			},
+			wantMax: jf.Ptr(0),
+			wantSub: jf.Ptr(2),
+		},
+		{
+			name: "non-zero MaxParentalRating without sub-rating",
+			policy: map[string]any{
+				"IsAdministrator":   false,
+				"MaxParentalRating": 13,
+			},
+			wantMax: jf.Ptr(13),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mc := &mockClient{
+				getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+					if strings.Contains(endpoint, "/Users/") {
+						return jsonInto(map[string]any{
+							"Name":   "admin",
+							"Id":     "test-user-id",
+							"Policy": tt.policy,
+						}, dest)
+					}
+					return nil
+				},
+			}
+
+			result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+				"action": "whoami",
+			})
+
+			text := resultText(t, result)
+			if result.IsError {
+				t.Fatalf("unexpected error: %s", text)
+			}
+			out := structured[jf.SystemInfoOutput](t, result)
+			if out.Whoami == nil {
+				t.Fatalf("missing whoami object in %s", text)
+			}
+			if out.Whoami.Username != "admin" {
+				t.Errorf("username = %q, want admin", out.Whoami.Username)
+			}
+			if out.Whoami.ParentalUnrestricted != tt.wantUnrestricted {
+				t.Errorf("parental_unrestricted = %v, want %v", out.Whoami.ParentalUnrestricted, tt.wantUnrestricted)
+			}
+			if (out.Whoami.MaxParentalRating == nil) != (tt.wantMax == nil) || (tt.wantMax != nil && *out.Whoami.MaxParentalRating != *tt.wantMax) {
+				t.Errorf("max_parental_rating = %v, want %v", out.Whoami.MaxParentalRating, tt.wantMax)
+			}
+			if (out.Whoami.MaxParentalSubRating == nil) != (tt.wantSub == nil) || (tt.wantSub != nil && *out.Whoami.MaxParentalSubRating != *tt.wantSub) {
+				t.Errorf("max_parental_sub_rating = %v, want %v", out.Whoami.MaxParentalSubRating, tt.wantSub)
+			}
+		})
 	}
 }
 
@@ -218,6 +377,11 @@ func healthCheckClient(version string) *mockClient {
 			switch endpoint {
 			case "/System/Info":
 				return jsonInto(systemInfoPayload(version), dest)
+			case "/System/Logs":
+				return jsonInto([]map[string]any{{
+					"Name":         "log_20260102.log",
+					"DateModified": "2026-01-02T00:00:00Z",
+				}}, dest)
 			case "/Backup":
 				return jsonInto([]map[string]any{{
 					"DateCreated":   time.Now().UTC().Format(time.RFC3339),
@@ -226,16 +390,22 @@ func healthCheckClient(version string) *mockClient {
 			}
 			return nil
 		},
+		getRawFunc: func(context.Context, string, url.Values) (string, error) {
+			return "[2026-01-02 00:00:00.000 +00:00] [INF] [1] Main: Startup complete\n", nil
+		},
 	}
 }
 
-// healthCheckReport decodes the JSON report that follows the health_check
-// header line.
+// healthCheckReport decodes the JSON report returned by health_check.
 func healthCheckReport(t *testing.T, text string) map[string]any {
 	t.Helper()
-	_, body, ok := strings.Cut(text, "\n\n")
-	if !ok {
-		t.Fatalf("health_check output has no report body: %s", text)
+	body := strings.TrimSpace(text)
+	if !strings.HasPrefix(body, "{") {
+		var ok bool
+		_, body, ok = strings.Cut(text, "\n\n")
+		if !ok {
+			t.Fatalf("health_check output has no report body: %s", text)
+		}
 	}
 	var report map[string]any
 	if err := json.Unmarshal([]byte(body), &report); err != nil {
@@ -417,13 +587,15 @@ func TestSystemInfo_PlaybackHistory_QueriesItemsWithUserID(t *testing.T) {
 					}},
 					"TotalRecordCount": 1,
 				}, dest)
+			case "/Users":
+				return nil
 			}
 			t.Errorf("unexpected GET %s", endpoint)
 			return nil
 		},
 	}
 
-	result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+	result := callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{
 		"action":  "playback_history",
 		"user_id": targetUser,
 	})
@@ -441,7 +613,7 @@ func TestSystemInfo_PlaybackHistory_QueriesItemsWithUserID(t *testing.T) {
 	if itemsParams.Get("Filters") != "IsPlayed" || itemsParams.Get("Recursive") != "true" {
 		t.Errorf("expected played-item filters to be kept, got %v", itemsParams)
 	}
-	if !strings.Contains(text, "Test Movie") || !strings.Contains(text, `"actual_playback": true`) {
+	if !strings.Contains(text, "Test Movie") || !strings.Contains(text, `"actual_playback":true`) {
 		t.Errorf("expected the item to be matched to its playback event, got: %s", text)
 	}
 }
@@ -460,8 +632,8 @@ func TestSystemInfo_PlaybackHistory_LastPlayedInTheServerZone(t *testing.T) {
 			return jsonInto(map[string]any{"Items": []map[string]any{}}, dest)
 		},
 	}
-	text := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "playback_history", "verified_only": false}))
-	if !strings.Contains(text, `"last_played": "2026-03-04T20:30:00-07:00"`) {
+	text := resultText(t, callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{"action": "playback_history", "verified_only": false}))
+	if !strings.Contains(text, `"last_played":"2026-03-04T20:30:00-07:00"`) {
 		t.Errorf("want last_played in the server's zone: %s", text)
 	}
 }
@@ -477,7 +649,7 @@ func TestSystemInfo_PlaybackHistory_DefaultsToCurrentUser(t *testing.T) {
 		},
 	}
 
-	result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+	result := callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{
 		"action": "playback_history",
 	})
 
@@ -508,6 +680,16 @@ var systemInfoSuppliedUserIDs = []string{
 // header line.
 func systemInfoEntries(t *testing.T, text string) []map[string]any {
 	t.Helper()
+	trimmed := strings.TrimSpace(text)
+	if strings.HasPrefix(trimmed, "{") {
+		var payload struct {
+			ActivityEntries []map[string]any `json:"activity_entries"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+			t.Fatalf("decoding system_info structured entries: %v\n%s", err, trimmed)
+		}
+		return payload.ActivityEntries
+	}
 	_, body, ok := strings.Cut(text, "\n\n")
 	if !ok {
 		t.Fatalf("output has no JSON body: %s", text)
@@ -546,25 +728,21 @@ func TestSystemInfo_PlaybackHistory_MatchesUserIDInAnyForm(t *testing.T) {
 				},
 			}
 
-			result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+			result := callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{
 				"action":        "playback_history",
 				"user_id":       supplied,
 				"verified_only": false,
 			})
 
-			text := resultText(t, result)
-			if result.IsError {
-				t.Fatalf("unexpected error: %s", text)
+			out := structured[jf.PlaybackStatsOutput](t, result)
+			actual := map[string]*bool{}
+			for _, e := range *out.History {
+				actual[e.ID] = e.ActualPlayback
 			}
-			actual := map[string]any{}
-			for _, e := range systemInfoEntries(t, text) {
-				id, _ := e["id"].(string)
-				actual[id] = e["actual_playback"]
-			}
-			if actual["item-1"] != true {
+			if actual["item-1"] == nil || !*actual["item-1"] {
 				t.Errorf("item-1 actual_playback = %v, want true for the user's own playback", actual["item-1"])
 			}
-			if actual["item-2"] != false {
+			if actual["item-2"] == nil || *actual["item-2"] {
 				t.Errorf("item-2 actual_playback = %v, want false for another user's playback", actual["item-2"])
 			}
 		})
@@ -700,8 +878,8 @@ func TestSystemInfo_ActivityLog_RejectsBadFilters(t *testing.T) {
 		want string
 	}{
 		{map[string]any{"severity": "loud"}, "severity for activity_log must be one or more of Trace, Debug, Information, Warning, Error, Critical, None"},
-		{map[string]any{"sort_by": "user"}, "sort_by for activity_log must be date, name, type, or severity"},
-		{map[string]any{"sort_order": "up"}, "sort_order must be ascending or descending"},
+		{map[string]any{"sort_by": "user"}, "does not equal any of: [date name type severity]"},
+		{map[string]any{"sort_order": "up"}, "does not equal any of: [ascending descending]"},
 		{map[string]any{"min_date": "2026-03-05", "max_date": "2026-03-04"}, "min_date (2026-03-05) is later than max_date (2026-03-04)"},
 		{map[string]any{"max_date": "soon"}, "max_date must be a date"},
 		{map[string]any{"item_id": "item-1"}, `item_id must be a Jellyfin item ID of 32 hexadecimal digits, with or without dashes, not "item-1"`},
@@ -760,17 +938,17 @@ func TestSystemInfo_PlaybackHistory_Verification(t *testing.T) {
 			return nil
 		},
 	}
-	text := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "playback_history"}))
-	if !strings.Contains(text, "Test Track") || !strings.Contains(text, `"actual_playback": true`) {
+	text := resultText(t, callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{"action": "playback_history"}))
+	if !strings.Contains(text, "Test Track") || !strings.Contains(text, `"actual_playback":true`) {
 		t.Errorf("want the track verified by its audio playback: %s", text)
 	}
 
 	logErr = errors.New("API error 500: failed")
-	result := callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "playback_history"})
+	result := callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{"action": "playback_history"})
 	if !result.IsError || !strings.Contains(resultText(t, result), "Set verified_only=false") {
 		t.Errorf("verified history without the activity log: %s", resultText(t, result))
 	}
-	result = callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "playback_history", "verified_only": false})
+	result = callTool(t, mc, "", "jellyfin_playback_stats", map[string]any{"action": "playback_history", "verified_only": false})
 	text = resultText(t, result)
 	if result.IsError || !strings.Contains(text, "Test Track") || strings.Contains(text, `"actual_playback":`) || !strings.Contains(text, "Playback could not be verified") {
 		t.Errorf("unverified history without the activity log: %s", text)
@@ -1038,4 +1216,389 @@ func TestSystemInfo_HealthCheck_SamplesErrorsSeparately(t *testing.T) {
 	if warns, _ := logs["last_warnings"].([]any); len(warns) != jf.HealthCheckMaxIssues {
 		t.Errorf("last_warnings = %v, want the last %d", warns, jf.HealthCheckMaxIssues)
 	}
+}
+
+func TestSystemInfo_HealthCheck_UncheckedLogOrBackupAndTaskDetails(t *testing.T) {
+	t.Run("log GetRaw failure sets status unknown and records recent_log_issues error", func(t *testing.T) {
+		mc := healthCheckClient("12.4.0")
+		mc.getRawFunc = func(context.Context, string, url.Values) (string, error) {
+			return "", errors.New("API error 500: log read failed")
+		}
+		report := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if report["status"] != "unknown" {
+			t.Errorf("status = %v, want unknown", report["status"])
+		}
+		logsSec, _ := report["recent_log_issues"].(map[string]any)
+		if errText, _ := logsSec["error"].(string); !strings.Contains(errText, "log read failed") {
+			t.Errorf("recent_log_issues = %v", report["recent_log_issues"])
+		}
+	})
+
+	t.Run("missing main log file sets status unknown", func(t *testing.T) {
+		mc := healthCheckClient("12.4.0")
+		baseGet := mc.getFunc
+		mc.getFunc = func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			if endpoint == "/System/Logs" {
+				return jsonInto([]map[string]any{{"Name": "FFmpeg.Transcode-1.log", "DateModified": "2026-01-02T00:00:00Z"}}, dest)
+			}
+			return baseGet(ctx, endpoint, params, dest)
+		}
+		report := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if report["status"] != "unknown" {
+			t.Errorf("status = %v, want unknown when no log_*.log exists", report["status"])
+		}
+		logsSec, _ := report["recent_log_issues"].(map[string]any)
+		if errText, _ := logsSec["error"].(string); !strings.Contains(errText, "no server log file") {
+			t.Errorf("recent_log_issues = %v", report["recent_log_issues"])
+		}
+	})
+
+	t.Run("unreadable backup date sets status unknown", func(t *testing.T) {
+		mc := healthCheckClient("12.4.0")
+		baseGet := mc.getFunc
+		mc.getFunc = func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			if endpoint == "/Backup" {
+				return jsonInto([]map[string]any{{"DateCreated": "not-a-timestamp", "ServerVersion": "12.4.0"}}, dest)
+			}
+			return baseGet(ctx, endpoint, params, dest)
+		}
+		report := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if report["status"] != "unknown" {
+			t.Errorf("status = %v, want unknown on unreadable backup date", report["status"])
+		}
+		backupsSec, _ := report["backups"].(map[string]any)
+		if errText, _ := backupsSec["error"].(string); !strings.Contains(errText, "unreadable DateCreated") {
+			t.Errorf("backups = %v", report["backups"])
+		}
+	})
+
+	t.Run("cancelled tasks do not trigger warnings while failed tasks include id and error_message", func(t *testing.T) {
+		mc := healthCheckClient("12.4.0")
+		baseGet := mc.getFunc
+		mc.getFunc = func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			if endpoint == "/ScheduledTasks" {
+				return jsonInto([]map[string]any{
+					{
+						"Id":   "task-cancel-1",
+						"Name": "Scan Media Library",
+						"LastExecutionResult": map[string]any{
+							"Status": "Cancelled",
+						},
+					},
+				}, dest)
+			}
+			return baseGet(ctx, endpoint, params, dest)
+		}
+		okReport := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if okReport["status"] != "ok" {
+			t.Errorf("status with only Cancelled task = %v, want ok", okReport["status"])
+		}
+
+		mc.getFunc = func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			if endpoint == "/ScheduledTasks" {
+				return jsonInto([]map[string]any{
+					{
+						"Id":   "task-fail-1",
+						"Name": "Clean Transcode Directory",
+						"LastExecutionResult": map[string]any{
+							"Status":       "Failed",
+							"EndTimeUtc":   "2026-01-02T03:00:00Z",
+							"ErrorMessage": "Permission denied: /var/cache/transcodes/" + strings.Repeat("é", 420),
+						},
+					},
+				}, dest)
+			}
+			return baseGet(ctx, endpoint, params, dest)
+		}
+		warnReport := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if warnReport["status"] != "warnings" {
+			t.Errorf("status with Failed task = %v, want warnings", warnReport["status"])
+		}
+		tasksSec, _ := warnReport["tasks"].(map[string]any)
+		rawFailed, _ := json.Marshal(tasksSec["failed"])
+		if !strings.Contains(string(rawFailed), `"id":"task-fail-1"`) || !strings.Contains(string(rawFailed), "Permission denied") || !utf8.Valid(rawFailed) {
+			t.Errorf("failed tasks = %s", rawFailed)
+		}
+	})
+
+	t.Run("log_file 404 points to action=logs", func(t *testing.T) {
+		mc := &mockClient{
+			getRawFunc: func(context.Context, string, url.Values) (string, error) {
+				return "", &jf.APIError{StatusCode: 404, Body: "Not Found"}
+			},
+		}
+		res := callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "log_file", "name": "missing.log"})
+		if !res.IsError || !strings.Contains(resultText(t, res), "action='logs'") {
+			t.Errorf("expected logs hint on 404, got: %s", resultText(t, res))
+		}
+	})
+}
+
+func TestSystemInfo_RedactionFFmpegActivityPagingWhoamiAndClock(t *testing.T) {
+	t.Run("redacts credentials across log_file, health_check, and activity_log", func(t *testing.T) {
+		secretLog := `[2026-01-02 01:00:00.000 +00:00] [ERR] [12] Api.Auth: GET /Items?api_key=0123456789abcdef0123456789abcdef&Limit=10 failed
+X-Emby-Token: deadbeefcafebabe0011223344556677 Authorization: Bearer secret-jwt-token
+[2026-01-02 01:01:00.000 +00:00] [WRN] [14] MediaBrowser.Net: MediaBrowser Token="my-secret-token" https://admin:s3cr3t@192.0.2.10:8096/System
+`
+		mc := healthCheckClient("12.4.0")
+		baseGet := mc.getFunc
+		mc.getFunc = func(ctx context.Context, endpoint string, params url.Values, dest any) error {
+			if endpoint == "/System/ActivityLog/Entries" {
+				return jsonInto(map[string]any{
+					"Items": []map[string]any{{
+						"Date":          "2026-01-02T01:02:00Z",
+						"Name":          "Webhook failed",
+						"Type":          "NotificationError",
+						"Severity":      "Error",
+						"Overview":      "POST https://hook:topsecret@example.com/cb?api_key=abcdef0123456789abcdef0123456789",
+						"ShortOverview": "password=hunter2",
+					}},
+					"TotalRecordCount": 1,
+				}, dest)
+			}
+			return baseGet(ctx, endpoint, params, dest)
+		}
+		mc.getRawFunc = func(context.Context, string, url.Values) (string, error) {
+			return secretLog, nil
+		}
+
+		lfText := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "log_file", "name": "log_20260102.log"}))
+		for _, leaked := range []string{"0123456789abcdef0123456789abcdef", "deadbeefcafebabe0011223344556677", "secret-jwt-token", "my-secret-token", "s3cr3t"} {
+			if strings.Contains(lfText, leaked) {
+				t.Errorf("log_file leaked secret %q:\n%s", leaked, lfText)
+			}
+		}
+		if !strings.Contains(lfText, "credential values redacted") {
+			t.Errorf("expected redaction count note in log_file:\n%s", lfText)
+		}
+
+		hcText := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"}))
+		for _, leaked := range []string{"0123456789abcdef0123456789abcdef", "deadbeefcafebabe0011223344556677", "my-secret-token", "s3cr3t"} {
+			if strings.Contains(hcText, leaked) {
+				t.Errorf("health_check leaked secret %q:\n%s", leaked, hcText)
+			}
+		}
+
+		alText := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "activity_log"}))
+		for _, leaked := range []string{"topsecret", "abcdef0123456789abcdef0123456789", "hunter2"} {
+			if strings.Contains(alText, leaked) {
+				t.Errorf("activity_log leaked secret %q:\n%s", leaked, alText)
+			}
+		}
+		if !strings.Contains(alText, "credential values redacted") {
+			t.Errorf("expected redaction count note in activity_log:\n%s", alText)
+		}
+	})
+
+	t.Run("headerless FFmpeg log strips frame progress and preserves tail failure", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("ffmpeg version 7.0.2-Jellyfin\n")
+		b.WriteString("Input #0, matroska,webm, from '/media/Copper Tide.mkv?api_key=ffeeddccbbaa99887766554433221100':\n")
+		for i := range 300 {
+			fmt.Fprintf(&b, "frame=%5d fps=60.0 q=24.0 size=   10240kB time=00:01:%02d.00 bitrate=1400.0kbits/s speed=2.50x\n", i*60, i%60)
+		}
+		for i := range 200 {
+			fmt.Fprintf(&b, "[hevc @ 0x55a] Stream packet info line %d %s\n", i, strings.Repeat("z", 260))
+		}
+		b.WriteString("[vaapi @ 0x55a] Hardware device init failed: -5 (Input/output error)\n")
+		b.WriteString("Conversion failed!\n")
+
+		tailRes := resultText(t, callTool(t, logFileClient(b.String()), "", "jellyfin_system_info", map[string]any{
+			"action":   "log_file",
+			"name":     "FFmpeg.Transcode-1.log",
+			"severity": "error",
+		}))
+		for _, want := range []string{"Conversion failed!", "Hardware device init failed", "Omitted 300 FFmpeg frame=/progress", "severity and min_date/max_date filters do not apply"} {
+			if !strings.Contains(tailRes, want) {
+				t.Errorf("FFmpeg tail result missing %q:\n%s", want, tailRes)
+			}
+		}
+		if strings.Contains(tailRes, "ffeeddccbbaa99887766554433221100") || strings.Contains(tailRes, "fps=60.0") {
+			t.Errorf("FFmpeg output kept unredacted key or frame= progress:\n%s", tailRes)
+		}
+
+		containsRes := resultText(t, callTool(t, logFileClient(b.String()), "", "jellyfin_system_info", map[string]any{
+			"action":   "log_file",
+			"name":     "FFmpeg.Transcode-1.log",
+			"contains": "Hardware device init failed",
+		}))
+		if !strings.Contains(containsRes, "1 matching line") || !strings.Contains(containsRes, "Conversion failed!") {
+			t.Errorf("FFmpeg contains result missing match + context:\n%s", containsRes)
+		}
+	})
+
+	t.Run("activity_log start_index, contains, has_user_id, username pushdown, and cross-action param rejection", func(t *testing.T) {
+		var gotParams url.Values
+		mc := &mockClient{
+			serverVersion: "12.4.0",
+			getFunc: func(_ context.Context, endpoint string, params url.Values, dest any) error {
+				switch endpoint {
+				case "/Users":
+					return jsonInto([]map[string]any{{"Id": systemInfoUserID, "Name": "UserAlpha"}}, dest)
+				case "/System/ActivityLog/Entries":
+					gotParams = maps.Clone(params)
+					return jsonInto(map[string]any{
+						"Items": []map[string]any{
+							{"Date": "2026-03-05T10:00:00Z", "Name": "Task finished", "Type": "TaskCompleted", "Severity": "Information"},
+							{"Date": "2026-03-05T09:00:00Z", "Name": "Copper Tide playback", "Type": "VideoPlaybackStopped", "Severity": "Information", "UserId": systemInfoUserID, "Overview": "Played Copper Tide on TV"},
+						},
+						"TotalRecordCount": 120,
+					}, dest)
+				}
+				return nil
+			},
+		}
+
+		// Paged server query sends StartIndex and reports "showing N from start_index=50 of 120".
+		paged := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+			"action":      "activity_log",
+			"start_index": 50,
+			"limit":       2,
+			"has_user_id": false,
+		}))
+		if gotParams.Get("StartIndex") != "50" || gotParams.Get("HasUserId") != "false" {
+			t.Errorf("sent params = %v, want StartIndex=50 and HasUserId=false", gotParams)
+		}
+		if !strings.Contains(paged, "showing 2 from start_index=50 of 120 entries") || !strings.Contains(paged, "start_index=52") {
+			t.Errorf("paged header/note = %s", paged)
+		}
+
+		// Username pushdown on Jellyfin 12+ and contains local text search.
+		userRes := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{
+			"action":   "activity_log",
+			"user_id":  "UserAlpha",
+			"contains": "copper tide",
+			"severity": "warn+error,Information",
+		}))
+		if gotParams.Get("Username") != "UserAlpha" {
+			t.Errorf("expected Username=UserAlpha pushed to Jellyfin 12+, got %v", gotParams)
+		}
+		if !strings.Contains(userRes, "Copper Tide playback") || strings.Contains(userRes, "Task finished") {
+			t.Errorf("contains/user filter unexpected result: %s", userRes)
+		}
+
+		// Inapplicable cross-action parameter rejected.
+		bad := callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "info", "contains": "err"})
+		if !bad.IsError || !strings.Contains(resultText(t, bad), "contains is only supported for activity_log or log_file") {
+			t.Errorf("expected cross-action error for contains on info, got: %s", resultText(t, bad))
+		}
+	})
+
+	t.Run("whoami permissions, all-folders library names, info server_utc_time, and health_check 24h error window", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				switch endpoint {
+				case "/Users/test-user-id":
+					return jsonInto(map[string]any{
+						"Id":   "test-user-id",
+						"Name": "admin",
+						"Policy": map[string]any{
+							"IsAdministrator":          true,
+							"IsDisabled":               false,
+							"EnableAllFolders":         true,
+							"EnableRemoteAccess":       true,
+							"EnableContentDeletion":    true,
+							"MaxActiveSessions":        4,
+							"BlockedTags":              []string{"restricted"},
+							"MaxParentalRating":        nil,
+							"RemoteClientBitrateLimit": 20000000,
+						},
+					}, dest)
+				case "/Library/VirtualFolders":
+					return jsonInto([]map[string]any{
+						{"Name": "Movies", "ItemId": "lib-1"},
+						{"Name": "Shows", "ItemId": "lib-2"},
+					}, dest)
+				case "/System/Info":
+					return jsonInto(systemInfoPayload("12.4.0"), dest)
+				case "/GetUtcTime":
+					return jsonInto(map[string]any{"ResponseTransmissionTime": "2026-12-06T20:00:00.0000000Z"}, dest)
+				case "/Plugins":
+					return jsonInto([]map[string]any{{"Name": "BrokenPlugin", "Version": "1.0", "Status": "Malfunctioned"}}, dest)
+				case "/System/Logs":
+					return jsonInto([]map[string]any{{"Name": "log_20261206.log", "DateModified": "2026-12-06T20:00:00Z"}}, dest)
+				case "/Backup":
+					return jsonInto([]map[string]any{{"DateCreated": time.Now().UTC().Format(time.RFC3339), "ServerVersion": "12.4.0"}}, dest)
+				}
+				return nil
+			},
+			getRawFunc: func(context.Context, string, url.Values) (string, error) {
+				// Error is 48 hours older than the newest INF line, while a plugin is Malfunctioned.
+				return "[2026-12-04 10:00:00.000 +00:00] [ERR] [9] Net.Socket: Old client abort\n[2026-12-06 20:00:00.000 +00:00] [INF] [1] Main: Steady state\n", nil
+			},
+		}
+
+		whoText := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "whoami"}))
+		for _, want := range []string{`"enable_content_deletion":true`, `"enable_remote_access":true`, `"max_active_sessions":4`, `"name":"Movies"`, `"name":"Shows"`, `"is_disabled":false`} {
+			if !strings.Contains(whoText, want) {
+				t.Errorf("whoami missing %s:\n%s", want, whoText)
+			}
+		}
+
+		infoText := resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "info"}))
+		if !strings.Contains(infoText, `"server_utc_time":"2026-12-06T20:00:00.0000000Z"`) {
+			t.Errorf("info missing server_utc_time:\n%s", infoText)
+		}
+
+		// Older (>24h) log error does not override active plugin warning.
+		hc := healthCheckReport(t, resultText(t, callTool(t, mc, "", "jellyfin_system_info", map[string]any{"action": "health_check"})))
+		if hc["status"] != "warnings" {
+			t.Errorf("health_check status = %v, want warnings when log error is >24h old and a plugin failed", hc["status"])
+		}
+		logSec, _ := hc["recent_log_issues"].(map[string]any)
+		if logSec["older_errors"] != float64(1) || logSec["recent_errors_24h"] != float64(0) {
+			t.Errorf("recent_log_issues window counts = %v", logSec)
+		}
+	})
+
+	t.Run("all 8 actions populate typed SystemInfoOutput StructuredContent", func(t *testing.T) {
+		mc := &mockClient{
+			getFunc: func(_ context.Context, endpoint string, _ url.Values, dest any) error {
+				switch endpoint {
+				case "/Users/test-user-id":
+					return jsonInto(map[string]any{"Id": "test-user-id", "Name": "admin", "Policy": map[string]any{"IsAdministrator": true}}, dest)
+				case "/System/Info":
+					return jsonInto(systemInfoPayload("12.4.0"), dest)
+				case "/System/Info/Storage":
+					return jsonInto(map[string]any{
+						"ProgramDataFolder": map[string]any{"Path": "/srv/config", "DeviceId": "/srv/config", "StorageType": "Fixed", "FreeSpace": int64(500_000_000_000), "UsedSpace": int64(50_000_000_000)},
+					}, dest)
+				case "/System/ActivityLog/Entries":
+					return jsonInto(map[string]any{"Items": []map[string]any{{"Date": "2026-03-05T10:00:00Z", "Name": "Started", "Type": "SessionStarted", "Severity": "Information"}}, "TotalRecordCount": 1}, dest)
+				case "/System/Logs":
+					return jsonInto([]map[string]any{{"Name": "log_20260305.log", "DateModified": "2026-03-05T10:00:00Z", "Size": 128}}, dest)
+				case "/ScheduledTasks", "/Plugins":
+					return jsonInto([]map[string]any{}, dest)
+				case "/Backup":
+					return jsonInto([]map[string]any{{"DateCreated": time.Now().UTC().Format(time.RFC3339), "ServerVersion": "12.4.0"}}, dest)
+				}
+				return nil
+			},
+			getRawFunc: func(context.Context, string, url.Values) (string, error) {
+				return "[2026-03-05 10:00:00.000 +00:00] [INF] [1] Main: Ready\n", nil
+			},
+		}
+		for _, tc := range []struct {
+			action string
+			args   map[string]any
+		}{
+			{"whoami", map[string]any{"action": "whoami"}},
+			{"info", map[string]any{"action": "info"}},
+			{"storage", map[string]any{"action": "storage"}},
+			{"activity_log", map[string]any{"action": "activity_log"}},
+			{"ping", map[string]any{"action": "ping"}},
+			{"logs", map[string]any{"action": "logs"}},
+			{"log_file", map[string]any{"action": "log_file", "name": "log_20260305.log"}},
+			{"health_check", map[string]any{"action": "health_check"}},
+		} {
+			res := callTool(t, mc, "", "jellyfin_system_info", tc.args)
+			if res.IsError {
+				t.Fatalf("%s unexpected error: %s", tc.action, resultText(t, res))
+			}
+			out := structured[jf.SystemInfoOutput](t, res)
+			if out.Action != tc.action {
+				t.Errorf("%s: StructuredContent.Action = %q, want %q", tc.action, out.Action, tc.action)
+			}
+		}
+	})
 }

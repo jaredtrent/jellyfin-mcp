@@ -2,321 +2,583 @@ package jellyfin
 
 type NoInput struct{}
 
+type LibrariesInput struct {
+	UserID string `json:"user_id,omitempty" jsonschema:"Optional username or 32-hex user ID to list only libraries visible to that account (omits server filesystem paths and scan status; omit for the full server library list)"`
+}
+
 // --- Discovery & Browsing ---
 
 type SearchInput struct {
-	Query string `json:"query" jsonschema:"Search query text to find matching media items"`
-	Type  string `json:"type,omitempty" jsonschema:"Filter by item type: Movie, Series, Episode, Audio, MusicAlbum, MusicVideo, BoxSet, Playlist, MusicArtist, Person, or Genre (the last three search names through their own endpoints)"`
-	Limit int    `json:"limit,omitempty" jsonschema:"Maximum number of results (default 30)"`
+	Query            string `json:"query,omitempty" jsonschema:"Name/title substring query (required unless type is Person, Studio, MusicArtist, or Genre; matches names, not plot text)"`
+	Type             string `json:"type,omitempty" jsonschema:"Comma-separated item types (Movie, Series, Season, Episode, Audio, MusicAlbum, MusicVideo, Video, BoxSet, Playlist, Book, AudioBook, Photo, PhotoAlbum; omit unless the user specifies types) OR one catalog type: Person (excludes music artists unless person_types includes Artist), Studio, MusicArtist, or Genre (video/item genres, optionally paired like 'Genre,Movie' or 'Genre,Series'; use jellyfin_music action=genres for music genres)"`
+	ExcludeItemTypes string `json:"exclude_item_types,omitempty" jsonschema:"Comma-separated item types to omit on item keyword searches (such as Episode)"`
+	PersonTypes      string `json:"person_types,omitempty" jsonschema:"Comma-separated roles for type=Person (such as Actor, Director, Writer, Producer, GuestStar, Composer; omit for all roles)"`
+	ParentID         string `json:"parent_id,omitempty" jsonschema:"Library name or folder ID to scope search or catalog listing to one library (always pass when a library is named; omit for all libraries)"`
+	IsFavorite       *bool  `json:"is_favorite,omitempty" jsonschema:"Filter items, Person, Studio, MusicArtist, or Genre to heart favorites"`
+	UserID           string `json:"user_id,omitempty" jsonschema:"Username or user ID for library visibility and favorites (defaults to connected user)"`
+	StartIndex       int    `json:"start_index,omitempty" jsonschema:"0-based paging offset (default 0)"`
+	Limit            int    `json:"limit,omitempty" jsonschema:"Max results (1 to 500; pass 1 for counts; default 30, or 50 when listing a catalog type without query)"`
 }
 
 type BrowseInput struct {
-	ParentID          string   `json:"parent_id,omitempty" jsonschema:"Library, series, season, or folder ID to browse within (from jellyfin_libraries, jellyfin_search, or jellyfin_browse)"`
-	Type              string   `json:"type,omitempty" jsonschema:"Filter by item type: Movie, Series, Episode, MusicVideo, Video, Audio, MusicAlbum, BoxSet, or Playlist (several types as a comma-separated list)"`
-	Genre             string   `json:"genre,omitempty" jsonschema:"Filter by genre name, such as Action, Comedy, Drama, Sci-Fi (several genres separated by |)"`
-	Year              *int     `json:"year,omitempty" jsonschema:"Filter by production year"`
-	Studio            string   `json:"studio,omitempty" jsonschema:"Filter by studio name (several separated by |)"`
-	Person            string   `json:"person,omitempty" jsonschema:"Filter by person name (actor, director, and so on)"`
-	Tags              string   `json:"tags,omitempty" jsonschema:"Filter by tag name (several separated by |)"`
-	SortBy            string   `json:"sort_by,omitempty" jsonschema:"Sort field: SortName, DateCreated, PremiereDate, CommunityRating, ProductionYear, Runtime, Random, DatePlayed, PlayCount (default SortName)"`
-	SortOrder         string   `json:"sort_order,omitempty" jsonschema:"Sort direction: Ascending or Descending (default Ascending)"`
-	IsFavorite        *bool    `json:"is_favorite,omitempty" jsonschema:"Filter to favorites only (true) or non-favorites only (false)"`
-	IsPlayed          *bool    `json:"is_played,omitempty" jsonschema:"Filter by Jellyfin played flag: true = marked played, false = unplayed. Auto-set when playback reaches the server threshold, or toggled manually"`
-	MinRating         *float64 `json:"min_community_rating,omitempty" jsonschema:"Minimum community rating filter (0.0 to 10.0)"`
-	OfficialRating    string   `json:"official_rating,omitempty" jsonschema:"Filter by content rating (such as G, PG, PG-13, R, TV-MA)"`
-	HasSubtitles      *bool    `json:"has_subtitles,omitempty" jsonschema:"Filter items with subtitles (true) or without (false)"`
-	AudioLanguages    string   `json:"audio_languages,omitempty" jsonschema:"Comma-separated audio track language codes as Jellyfin stores them (such as eng,jpn; und matches untagged). Needs Jellyfin 12+"`
-	SubtitleLanguages string   `json:"subtitle_languages,omitempty" jsonschema:"Comma-separated subtitle language codes as Jellyfin stores them (such as eng,spa; und matches untagged). Needs Jellyfin 12+; cannot be combined with has_subtitles=false"`
-	MinHeight         *int     `json:"min_height,omitempty" jsonschema:"Minimum video height in pixels (prefer min_width for widescreen; useful for 4:3 such as 1000 with is_hd=true for 1440x1080, or 4200 for 4:3 8K)"`
-	MaxHeight         *int     `json:"max_height,omitempty" jsonschema:"Maximum video height in pixels (prefer is_hd=false for SD, because cropped widescreen HD can be under 576 pixels tall)"`
-	MinWidth          *int     `json:"min_width,omitempty" jsonschema:"Minimum video width in pixels (such as 1200 for 720p+, 1800 with is_hd=true for widescreen 1080p, or 7600 for 8K)"`
-	MaxWidth          *int     `json:"max_width,omitempty" jsonschema:"Maximum video width in pixels (such as 1799 with is_hd=true and max_height=999 for 720p, or 7599 with is_4k=true and max_height=4199 for 4K without 8K; for SD prefer is_hd=false)"`
-	IsHD              *bool    `json:"is_hd,omitempty" jsonschema:"false = standard definition (width < 1200; prefer over max_width/max_height for SD or DVD). true = HD (720p, 1080p, 1440p) excluding 4K/8K; combine with is_4k=true for all HD, 4K, and 8K"`
-	Is4K              *bool    `json:"is_4k,omitempty" jsonschema:"true = 4K and 8K (width >= 3800 or height >= 2100). Omit for non-4K: false matches nothing and is refused (use is_hd or max_width=3799, max_height=2099)"`
-	GroupBySeries     *bool    `json:"group_by_series,omitempty" jsonschema:"When true with type=Episode, return distinct matching series (id, name, type, matching_episodes, total_episodes) sorted by name instead of episodes; omit sort and created-date filters. Pass a series id as parent_id without group_by_series to list its matching episodes"`
-	MinDateCreated    string   `json:"min_date_created,omitempty" jsonschema:"Items added on or after YYYY-MM-DD (server time zone) or RFC 3339 timestamp; orders newest first (omit sort_by/sort_order)"`
-	MaxDateCreated    string   `json:"max_date_created,omitempty" jsonschema:"Items added on or before YYYY-MM-DD (whole day, server time zone) or RFC 3339 timestamp; orders newest first (omit sort_by/sort_order)"`
-	MinPremiereDate   string   `json:"min_premiere_date,omitempty" jsonschema:"Items released on or after this date (YYYY-MM-DD, read by Jellyfin in UTC)"`
-	MaxPremiereDate   string   `json:"max_premiere_date,omitempty" jsonschema:"Items released on or before this date (YYYY-MM-DD, read by Jellyfin in UTC)"`
-	Limit             int      `json:"limit,omitempty" jsonschema:"Maximum results per page (default 50)"`
-	StartIndex        int      `json:"start_index,omitempty" jsonschema:"Starting index for pagination (default 0)"`
-	UserID            string   `json:"user_id,omitempty" jsonschema:"User ID from jellyfin_users list (not a username). The results then show that user's played state, favorites, and last_played, and only the libraries that user can see. Defaults to the configured user."`
+	ParentID          string   `json:"parent_id,omitempty" jsonschema:"Library name/ID"`
+	Type              string   `json:"type,omitempty" jsonschema:"Movie, Series, Season, Episode, MusicVideo, Video, Audio, MusicAlbum, BoxSet, Playlist"`
+	NameStartsWith    string   `json:"name_starts_with,omitempty" jsonschema:"SortName prefix"`
+	Genre             string   `json:"genre,omitempty" jsonschema:"Pipe/comma = OR"`
+	Year              *int     `json:"year,omitempty"`
+	Studio            string   `json:"studio,omitempty" jsonschema:"Pipe = OR"`
+	Person            string   `json:"person,omitempty" jsonschema:"Person name/IDs"`
+	PersonTypes       string   `json:"person_types,omitempty" jsonschema:"Actor, Director, Writer, Producer, Composer"`
+	Artist            string   `json:"artist,omitempty" jsonschema:"Music artist name/ID (Audio or MusicAlbum)"`
+	Tags              string   `json:"tags,omitempty" jsonschema:"Pipe/comma = OR"`
+	SeriesStatus      string   `json:"series_status,omitempty" jsonschema:"Continuing or Ended"`
+	SortBy            string   `json:"sort_by,omitempty" jsonschema:"SortName, DateCreated, DateLastContentAdded, PremiereDate, CommunityRating, CriticRating, ProductionYear, Runtime, Random, DatePlayed, PlayCount"`
+	SortOrder         string   `json:"sort_order,omitempty"`
+	IsFavorite        *bool    `json:"is_favorite,omitempty" jsonschema:"Heart favorite"`
+	IsLiked           *bool    `json:"is_liked,omitempty" jsonschema:"Thumbs-up (true) or down (false)"`
+	IsPlayed          *bool    `json:"is_played,omitempty"`
+	IsResumable       *bool    `json:"is_resumable,omitempty"`
+	IsMissing         *bool    `json:"is_missing,omitempty" jsonschema:"On-disk (false) or missing (true)"`
+	HasTmdbID         *bool    `json:"has_tmdb_id,omitempty"`
+	HasImdbID         *bool    `json:"has_imdb_id,omitempty"`
+	HasOverview       *bool    `json:"has_overview,omitempty"`
+	MinRating         *float64 `json:"min_community_rating,omitempty"`
+	MinCriticRating   *float64 `json:"min_critic_rating,omitempty"`
+	OfficialRating    string   `json:"official_rating,omitempty" jsonschema:"Pipe/comma = OR"`
+	MaxOfficialRating string   `json:"max_official_rating,omitempty" jsonschema:"Ceiling rating"`
+	HasSubtitles      *bool    `json:"has_subtitles,omitempty"`
+	AudioLanguages    string   `json:"audio_languages,omitempty" jsonschema:"ISO codes (12+)"`
+	SubtitleLanguages string   `json:"subtitle_languages,omitempty" jsonschema:"Include-only ISO codes"`
+	Resolution        string   `json:"resolution,omitempty"`
+	MinResolution     string   `json:"min_resolution,omitempty"`
+	MinHeight         *int     `json:"min_height,omitempty"`
+	MaxHeight         *int     `json:"max_height,omitempty"`
+	MinWidth          *int     `json:"min_width,omitempty"`
+	MaxWidth          *int     `json:"max_width,omitempty"`
+	IsHD              *bool    `json:"is_hd,omitempty"`
+	Is4K              *bool    `json:"is_4k,omitempty"`
+	GroupBySeries     *bool    `json:"group_by_series,omitempty" jsonschema:"With type=Episode, group by series"`
+	MinDateCreated    string   `json:"min_date_created,omitempty" jsonschema:"Added >= YYYY-MM-DD"`
+	MaxDateCreated    string   `json:"max_date_created,omitempty" jsonschema:"Added <= YYYY-MM-DD"`
+	MinPremiereDate   string   `json:"min_premiere_date,omitempty" jsonschema:"Premiere >= YYYY-MM-DD"`
+	MaxPremiereDate   string   `json:"max_premiere_date,omitempty" jsonschema:"Premiere <= YYYY-MM-DD"`
+	Limit             int      `json:"limit,omitempty" jsonschema:"Default 50, max 500 (1 for counts)"`
+	StartIndex        int      `json:"start_index,omitempty"`
+	UserID            string   `json:"user_id,omitempty" jsonschema:"Username/ID (defaults to connected user)"`
 }
 
 type GetItemInput struct {
-	ItemID string `json:"item_id" jsonschema:"Jellyfin item ID (from search or browse results)"`
+	ItemID      string `json:"item_id" jsonschema:"Single 32-hex Jellyfin item ID or exact item title (such as 'Night Ferry' or 'Night Ferry (2023)'; one item per call)"`
+	UserID      string `json:"user_id,omitempty" jsonschema:"Username or user ID whose watch state and resume point appear in user_data (defaults to connected user)"`
+	PeopleLimit *int   `json:"people_limit,omitempty" jsonschema:"Max non-Director/Writer cast and crew entries in people (1-500, default 15; every Director and Writer is always kept)"`
 }
 
 type RecommendationsInput struct {
-	Action   string `json:"action" jsonschema:"Action: next_up (next episodes in progress series), suggestions (personalized picks), latest (recently added to library), similar (items like a given item - requires item_id), movie_recs (movie recommendations), upcoming (upcoming TV episodes), recently_played (items marked played, newest play first, including items marked played by hand; for verified watch history use jellyfin_system_info playback_history)"`
-	ItemID   string `json:"item_id,omitempty" jsonschema:"Item ID required for 'similar'. Get from search or browse results"`
-	ParentID string `json:"parent_id,omitempty" jsonschema:"Library ID to scope 'latest' results. Get from jellyfin_libraries"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Maximum results (default 25; 100 for next_up and upcoming, 500 for recently_played; for movie_recs it is per category)"`
+	Action           string `json:"action" jsonschema:"next_up ('watch next' TV), resume (Continue Watching), upcoming (unaired TV), movie_recs, latest ('what is new'), suggestions ('recommend something', NOT 'watch next'), similar (needs item_id), or recently_played"`
+	ItemID           string `json:"item_id,omitempty" jsonschema:"32-hex seed ID for similar"`
+	SeriesID         string `json:"series_id,omitempty" jsonschema:"Series title or ID for next_up"`
+	ParentID         string `json:"parent_id,omitempty" jsonschema:"Library name or ID for latest, next_up, resume, upcoming, movie_recs, recently_played"`
+	Type             string `json:"type,omitempty" jsonschema:"Item type for latest, resume, or suggestions (Movie, Episode, Series, Audio)"`
+	MediaType        string `json:"media_type,omitempty" jsonschema:"Media type for suggestions (Video, Audio, Photo, Book)"`
+	IsPlayed         *bool  `json:"is_played,omitempty" jsonschema:"Played filter for latest"`
+	GroupItems       *bool  `json:"group_items,omitempty" jsonschema:"Group episodes by series on latest (default true; false with type='Episode' for single episodes)"`
+	EnableRewatching *bool  `json:"enable_rewatching,omitempty" jsonschema:"Include finished series on next_up"`
+	Rewatching       *bool  `json:"rewatching,omitempty" jsonschema:"Alias for enable_rewatching"`
+	NextUpDateCutoff string `json:"next_up_date_cutoff,omitempty" jsonschema:"Cutoff YYYY-MM-DD for next_up"`
+	CutoffDate       string `json:"cutoff_date,omitempty" jsonschema:"Alias for next_up_date_cutoff"`
+	EnableResumable  *bool  `json:"enable_resumable,omitempty" jsonschema:"Include resumable episodes on next_up (default true)"`
+	CategoryLimit    *int   `json:"category_limit,omitempty" jsonschema:"Max groups on movie_recs (1-50, default 5)"`
+	StartIndex       *int   `json:"start_index,omitempty" jsonschema:"0-based offset for next_up or recently_played"`
+	Limit            int    `json:"limit,omitempty" jsonschema:"Max items (1-500): movie_recs per group (default 8), suggestions (default 10), others (default 25)"`
+	UserID           string `json:"user_id,omitempty" jsonschema:"Username or user ID"`
 }
 
 // --- Media Navigation ---
 
 type TVShowsInput struct {
-	Action       string `json:"action" jsonschema:"Action to perform: seasons (list all seasons of a series), episodes (list episodes in a season), next_up (next unplayed episode for a series or all series)"`
-	SeriesID     string `json:"series_id,omitempty" jsonschema:"Series ID (required for seasons and episodes, optional for next_up to scope to one series)"`
-	SeasonNumber *int   `json:"season_number,omitempty" jsonschema:"Season number (required for episodes action, such as 1 for Season 1)"`
-	Limit        int    `json:"limit,omitempty" jsonschema:"Maximum results for next_up (default 100)"`
+	Action           string `json:"action" jsonschema:"seasons (library seasons with episode_count and played/unplayed_count; pass user_id for another user), episodes (library episodes across all seasons or one season_number/season_id, with paging, position, last_played, and user_id), or next_up (TV episodes only in recent-activity order, 1 per series; pass parent_id when a library is named; includes resumable episodes; see jellyfin_recommendations next_up, resume for movies, and upcoming for unaired episodes)"`
+	SeriesID         string `json:"series_id,omitempty" jsonschema:"Series title or 32-hex ID (pass title directly without searching first; required for seasons and episodes, optional filter for next_up)"`
+	SeasonNumber     *int   `json:"season_number,omitempty" jsonschema:"Optional season number for episodes (0 for Specials, 1 for Season 1; omit with season_id unset for all seasons in order)"`
+	SeasonID         string `json:"season_id,omitempty" jsonschema:"Optional 32-hex season ID from seasons for episodes (requires series_id; call seasons to map names)"`
+	ParentID         string `json:"parent_id,omitempty" jsonschema:"Library name (pass directly when a library such as 'TV Shows' is named) or folder ID for next_up"`
+	EnableRewatching *bool  `json:"enable_rewatching,omitempty" jsonschema:"Include completed series for rewatching on next_up"`
+	Rewatching       *bool  `json:"rewatching,omitempty" jsonschema:"Alias for enable_rewatching"`
+	NextUpDateCutoff string `json:"next_up_date_cutoff,omitempty" jsonschema:"Cutoff date YYYY-MM-DD for next_up (omit series not watched since this date)"`
+	EnableResumable  *bool  `json:"enable_resumable,omitempty" jsonschema:"Include partially watched resumable episodes on next_up (default true)"`
+	StartIndex       *int   `json:"start_index,omitempty" jsonschema:"0-based paging offset for episodes or next_up"`
+	Limit            int    `json:"limit,omitempty" jsonschema:"Max results (default 25, max 500 on next_up; optional page size 1-500 on episodes)"`
+	UserID           string `json:"user_id,omitempty" jsonschema:"Username or user ID for watch progress, resume position, and next_up (defaults to connected user)"`
 }
 
 type MusicInput struct {
-	Action string `json:"action" jsonschema:"Action: artists (browse all artists), album_artists (browse album artists only), genres (list music genres), instant_mix (generate auto-playlist from a seed item)"`
-	Query  string `json:"query,omitempty" jsonschema:"Filter artists or genres by name"`
-	ItemID string `json:"item_id,omitempty" jsonschema:"Seed item ID for instant_mix (album, artist, song, or playlist ID)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum results (default 200; 25 for instant_mix)"`
-}
-
-type PeopleInput struct {
-	Action string `json:"action" jsonschema:"Action: persons (list actors, directors, writers, and other credits; music artists are listed by jellyfin_music) or studios (list production studios)"`
-	Query  string `json:"query,omitempty" jsonschema:"Filter by name"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum results (default 200)"`
+	Action     string `json:"action" jsonschema:"artists (performers on any track, including guests), album_artists (primary album artists), genres (music genres across music libraries or one parent_id), or instant_mix (temporary track mix from one seed item_id)"`
+	Query      string `json:"query,omitempty" jsonschema:"Case-insensitive name substring filter (artist names on artists/album_artists; genre names on genres; pass genre to filter artists by genre)"`
+	ItemID     string `json:"item_id,omitempty" jsonschema:"Single 32-hex seed ID for instant_mix only (Audio, MusicAlbum, MusicArtist from artists, Playlist, or MusicGenre from genres; names and non-music types rejected)"`
+	ParentID   string `json:"parent_id,omitempty" jsonschema:"Music library name or folder ID for artists, album_artists, or genres (omit for all music libraries)"`
+	Genre      string `json:"genre,omitempty" jsonschema:"Genre filter (pipe/comma = OR) for artists or album_artists"`
+	IsFavorite *bool  `json:"is_favorite,omitempty" jsonschema:"Filter artists, album_artists, or genres to heart favorites"`
+	SortBy     string `json:"sort_by,omitempty" jsonschema:"Sort for artists, album_artists, or genres: SortName (default), SongCount, AlbumCount, DateCreated, PremiereDate, PlayCount, or DatePlayed"`
+	SortOrder  string `json:"sort_order,omitempty" jsonschema:"Ascending or Descending for artists, album_artists, or genres"`
+	StartIndex *int   `json:"start_index,omitempty" jsonschema:"0-based paging offset for artists, album_artists, or genres (default 0)"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Max results (1-500; default 50 for artists, album_artists, and genres; default 25 for instant_mix)"`
+	UserID     string `json:"user_id,omitempty" jsonschema:"Username or user ID for library visibility, favorites, and instant_mix (defaults to connected user)"`
 }
 
 // --- User Media Management ---
 
 type UserDataInput struct {
-	Action        string   `json:"action" jsonschema:"Action: favorite (add to favorites), unfavorite (remove), like (thumbs up), dislike (thumbs down), clear_rating (remove rating), mark_played (set played flag), mark_unplayed (clear played flag), rate (set numeric rating 0-10), get_user_data (read play state), set_user_data (write play state; asks the user to confirm)"`
-	ItemID        string   `json:"item_id" jsonschema:"Jellyfin item ID to act on"`
-	Rating        *float64 `json:"rating,omitempty" jsonschema:"Numeric rating 0.0-10.0 for rate or set_user_data"`
-	PlayCount     *int     `json:"play_count,omitempty" jsonschema:"Play count for set_user_data"`
-	PositionTicks *int64   `json:"position_ticks,omitempty" jsonschema:"Playback position in ticks for set_user_data (10,000,000 ticks = 1 second)"`
-	Played        *bool    `json:"played,omitempty" jsonschema:"Played status for set_user_data"`
-	Confirm       *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm set_user_data. Set to true only after the user agreed to the warning this tool returned"`
+	Action         string   `json:"action" jsonschema:"User-data action"`
+	ItemID         string   `json:"item_id,omitempty" jsonschema:"32-hex item GUID or exact item title (pass item_id or item_ids)"`
+	ItemIDs        []string `json:"item_ids,omitempty" jsonschema:"Multiple item GUIDs or exact titles for batch writes (at most 50)"`
+	UserID         string   `json:"user_id,omitempty" jsonschema:"Username or 32-hex user ID (all actions; omit for connected user)"`
+	Rating         *float64 `json:"rating,omitempty" jsonschema:"Rating 0-10 for rate or set_user_data"`
+	PlayCount      *int     `json:"play_count,omitempty" jsonschema:"Non-negative play count for set_user_data"`
+	PositionTicks  *int64   `json:"position_ticks,omitempty" jsonschema:"Non-negative position in ticks for set_user_data (10,000,000 = 1s)"`
+	Played         *bool    `json:"played,omitempty" jsonschema:"Played flag for set_user_data"`
+	DatePlayed     string   `json:"date_played,omitempty" jsonschema:"Optional play timestamp (YYYY-MM-DD or RFC 3339, server TZ) for mark_played"`
+	LastPlayedDate string   `json:"last_played_date,omitempty" jsonschema:"Optional last-played timestamp (YYYY-MM-DD or RFC 3339, server TZ) for set_user_data"`
+	Confirm        *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm mark_unplayed or set_user_data; never set true before CONFIRMATION REQUIRED"`
 }
 
 type PlaylistsInput struct {
-	Action     string   `json:"action" jsonschema:"Action: list (all playlists), create (new playlist), get (playlist items), add_items (add to playlist), remove_items (remove from playlist), move_item (reorder), deduplicate (find/remove duplicate entries), delete (delete the playlist itself)"`
-	PlaylistID string   `json:"playlist_id,omitempty" jsonschema:"Playlist ID (required for get, add_items, remove_items, move_item, deduplicate, delete)"`
-	Name       string   `json:"name,omitempty" jsonschema:"Playlist name (required for create)"`
-	ItemIDs    []string `json:"item_ids,omitempty" jsonschema:"Item IDs to create the playlist with, add, or remove; remove_items removes every entry of each item"`
-	ItemID     string   `json:"item_id,omitempty" jsonschema:"Item ID for move_item; the item's first entry is moved"`
-	NewIndex   *int     `json:"new_index,omitempty" jsonschema:"New 0-based position for move_item, counted in the reordered playlist; an index past the end moves the entry to the end"`
-	MediaType  string   `json:"media_type,omitempty" jsonschema:"Media type for create: Audio or Video"`
-	DryRun     *bool    `json:"dry_run,omitempty" jsonschema:"Preview the requests remove_items, move_item, or deduplicate would send, without changing the playlist (default true for deduplicate, false otherwise)"`
-	Confirm    *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm remove_items, delete, or deduplicate with dry_run=false. Set to true only after the user agreed to the warning this tool returned"`
+	Action     string   `json:"action" jsonschema:"Playlist action"`
+	PlaylistID string   `json:"playlist_id,omitempty" jsonschema:"Playlist name or ID (all actions except list and create)"`
+	UserID     string   `json:"user_id,omitempty" jsonschema:"Username/ID: list/get scope, create owner, or share/unshare target (omit elsewhere)"`
+	Name       string   `json:"name,omitempty" jsonschema:"Playlist name for create or update"`
+	IsPublic   *bool    `json:"is_public,omitempty" jsonschema:"Public flag for create or update (false removes access)"`
+	CanEdit    *bool    `json:"can_edit,omitempty" jsonschema:"Grant edit access on share (default false)"`
+	ItemIDs    []string `json:"item_ids,omitempty" jsonschema:"Hex item IDs: optional on create (omit for empty), required on add_items/remove_items"`
+	EntryIDs   []string `json:"entry_ids,omitempty" jsonschema:"Exact entry_id values from get for remove_items"`
+	ItemID     string   `json:"item_id,omitempty" jsonschema:"Item ID for move_item (first match unless entry_id set)"`
+	EntryID    string   `json:"entry_id,omitempty" jsonschema:"Exact entry_id from get for move_item"`
+	Position   *int     `json:"position,omitempty" jsonschema:"0-based insert index for add_items (omit to append)"`
+	NewIndex   *int     `json:"new_index,omitempty" jsonschema:"0-based target index for move_item"`
+	MediaType  string   `json:"media_type,omitempty" jsonschema:"Optional Audio, Video, Photo, Book, or Unknown for create"`
+	StartIndex *int     `json:"start_index,omitempty" jsonschema:"0-based offset for list or get"`
+	Limit      int      `json:"limit,omitempty" jsonschema:"Max entries for list or get"`
+	SortBy     string   `json:"sort_by,omitempty" jsonschema:"List sort: SortName, DateCreated, PremiereDate, Runtime, or DatePlayed"`
+	SortOrder  string   `json:"sort_order,omitempty" jsonschema:"Ascending or Descending for list"`
+	DryRun     *bool    `json:"dry_run,omitempty" jsonschema:"Preview remove_items, move_item, or deduplicate (default true on deduplicate)"`
+	Confirm    *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete, remove_items, unshare, update (is_public=false), move_item, or deduplicate (dry_run=false); call with confirm unset first, never ask in plain text first"`
 }
 
 type CollectionsInput struct {
-	Action       string   `json:"action" jsonschema:"Action: create (new box set collection), add_items (add items to collection), remove_items (remove items from collection)"`
-	CollectionID string   `json:"collection_id,omitempty" jsonschema:"Collection ID (required for add_items, remove_items); find collections with jellyfin_browse type=BoxSet"`
-	Name         string   `json:"name,omitempty" jsonschema:"Collection name (required for create)"`
-	ItemIDs      []string `json:"item_ids,omitempty" jsonschema:"Item IDs to add or remove"`
-	ParentID     string   `json:"parent_id,omitempty" jsonschema:"Parent folder ID for create; usually omit"`
-	Confirm      *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm remove_items. Set to true only after the user agreed to the warning this tool returned"`
+	Action       string   `json:"action" jsonschema:"BoxSet action: create (ask user agreement first), add_items (ask user agreement first), remove_items, delete, or item_collections (read-only)"`
+	CollectionID string   `json:"collection_id,omitempty" jsonschema:"BoxSet name or ID (required with item_ids for add_items or remove_items; required for delete; omit on create and item_collections)"`
+	Name         string   `json:"name,omitempty" jsonschema:"Collection name for create"`
+	ItemID       string   `json:"item_id,omitempty" jsonschema:"32-hex item ID (required for item_collections; omit on other actions)"`
+	ItemIDs      []string `json:"item_ids,omitempty" jsonschema:"Hex item IDs (required with collection_id for add_items or remove_items; optional initial members on create)"`
+	ParentID     string   `json:"parent_id,omitempty" jsonschema:"Optional parent library name or folder ID for create"`
+	IsLocked     *bool    `json:"is_locked,omitempty" jsonschema:"Freeze collection metadata on create so scrapers do not overwrite it (default false)"`
+	Confirm      *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm remove_items or delete; call with confirm unset first, never set true before CONFIRMATION REQUIRED"`
 }
 
 // --- Playback & Sessions ---
 
 type SessionsInput struct {
-	Action string `json:"action" jsonschema:"Action: list (all active sessions with now-playing, playback method, transcoding details, and session IDs), resume (items with in-progress playback)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum resume items (default 100)"`
+	Action                string `json:"action" jsonschema:"list (live sessions watching or connected right now) or resume (use for 'in the middle of', 'haven't finished', or Continue Watching: saved in-progress items and exact stop positions; pass user_id='all' for household; excludes unstarted Next Up)"`
+	Limit                 int    `json:"limit,omitempty" jsonschema:"For resume only: max items (1 to 500, default 25; omit on list)"`
+	UserID                string `json:"user_id,omitempty" jsonschema:"Username or user ID (on list, omit for all sessions or filter to one user; on resume, omit for connected user, pass username/ID for one user, or pass 'all' as admin for everyone in the household)"`
+	ActiveWithinSeconds   *int   `json:"active_within_seconds,omitempty" jsonschema:"For list: only sessions active within the last N seconds (such as 3600 for 1h; omit for all held sessions)"`
+	DeviceID              string `json:"device_id,omitempty" jsonschema:"For list: filter sessions by Jellyfin DeviceId or device/client name substring (not username)"`
+	IncludeItemTypes      string `json:"include_item_types,omitempty" jsonschema:"For resume: comma-separated playable types, such as Movie or Episode (defaults to playable items)"`
+	ParentID              string `json:"parent_id,omitempty" jsonschema:"For resume: library name or folder ID (such as 'Movies')"`
+	SearchTerm            string `json:"search_term,omitempty" jsonschema:"For resume: title substring to check exact stop position (if 0 matches, check jellyfin_playback_stats played_status when monitor-media is enabled)"`
+	ExcludeActiveSessions *bool  `json:"exclude_active_sessions,omitempty" jsonschema:"For resume: set true to omit items playing right now in an active session"`
 }
 
-type PlaybackControlInput struct {
-	SessionID string `json:"session_id" jsonschema:"Session ID to control (get from jellyfin_sessions list action)"`
-	Command   string `json:"command" jsonschema:"Command: Pause, Unpause, Stop, NextTrack, PreviousTrack, Seek, Mute, Unmute, ToggleMute, SetVolume, SendMessage, GoHome, GoToSettings, ChannelUp, ChannelDown, DisplayContent"`
-	SeekTicks *int64 `json:"seek_position_ticks,omitempty" jsonschema:"Position in ticks for Seek (10,000,000 ticks = 1 second)"`
-	Volume    *int   `json:"volume,omitempty" jsonschema:"Volume level 0-100 (required for SetVolume)"`
-	Message   string `json:"message,omitempty" jsonschema:"Text message for SendMessage"`
-	ItemID    string `json:"item_id,omitempty" jsonschema:"Item ID for DisplayContent (navigate client to show an item)"`
-}
-
-type PlayInput struct {
-	SessionID   string   `json:"session_id" jsonschema:"Target session ID (get from jellyfin_sessions list action)"`
-	ItemIDs     []string `json:"item_ids" jsonschema:"Ordered list of item IDs to play"`
-	PlayCommand string   `json:"play_command,omitempty" jsonschema:"Queue mode: PlayNow (replace queue and start, default), PlayNext (insert after current), PlayLast (append to end)"`
-	StartIndex  *int     `json:"start_index,omitempty" jsonschema:"Index in item_ids to start from (default 0)"`
+type PlaybackInput struct {
+	Action              string   `json:"action" jsonschema:"PascalCase command (PlayNow, PlayShuffle, PlayInstantMix, Stop, and GoHome interrupt; PlayNext/PlayLast queue; ChannelUp/ChannelDown step Live TV)"`
+	SessionID           string   `json:"session_id" jsonschema:"Session ID or device name from jellyfin_sessions list"`
+	ItemIDs             []string `json:"item_ids,omitempty" jsonschema:"Item, container, or LiveTvChannel IDs for Play*"`
+	ItemID              string   `json:"item_id,omitempty" jsonschema:"Single ID for DisplayContent or Play*"`
+	StartIndex          *int     `json:"start_index,omitempty" jsonschema:"0-based index in item_ids"`
+	StartPositionTicks  *int64   `json:"start_position_ticks,omitempty" jsonschema:"Start ticks for Play* (or pass position)"`
+	MediaSourceID       string   `json:"media_source_id,omitempty" jsonschema:"MediaSourceId for Play*"`
+	AudioStreamIndex    *int     `json:"audio_stream_index,omitempty" jsonschema:"Audio stream index (Play* or SetAudioStreamIndex)"`
+	SubtitleStreamIndex *int     `json:"subtitle_stream_index,omitempty" jsonschema:"Subtitle stream index (-1 turns off)"`
+	Position            string   `json:"position,omitempty" jsonschema:"'h:mm:ss', 'm:ss', or seconds (Seek or Play*)"`
+	OffsetSeconds       *int64   `json:"offset_seconds,omitempty" jsonschema:"Relative seconds (+/-) for Seek"`
+	SeekTicks           *int64   `json:"seek_position_ticks,omitempty" jsonschema:"Position in 100-ns ticks for Seek"`
+	Volume              *int     `json:"volume,omitempty" jsonschema:"App volume 0-100 for SetVolume"`
+	MaxStreamingBitrate *int64   `json:"max_streaming_bitrate,omitempty" jsonschema:"Bitrate in bps for SetMaxStreamingBitrate"`
+	Message             string   `json:"message,omitempty" jsonschema:"Text for SendMessage"`
+	Header              string   `json:"header,omitempty" jsonschema:"Header title for SendMessage"`
+	TimeoutMs           *int64   `json:"timeout_ms,omitempty" jsonschema:"Auto-hide timeout (ms) for SendMessage"`
 }
 
 // --- Administration ---
 
 type SystemInfoInput struct {
-	Action       string `json:"action" jsonschema:"Action: whoami (current user identity and permissions), info (server name, version, and pending restart), storage (disk space), activity_log (events such as sign-ins, playback, user changes, failed scheduled tasks, and plugin updates; server errors are in log_file), ping (check responsiveness), logs (list log files), log_file (read a server log's entries, filtered by severity, time, and text), playback_history (recently played items with play counts, not an event log), health_check (one report on server status, storage, tasks, plugins, logs, and backups)"`
-	Limit        int    `json:"limit,omitempty" jsonschema:"Maximum entries: activity_log (default 200), playback_history (default 500), logs (default 25), or log_file (the newest matching entries, default 100, at most 500)"`
-	Name         string `json:"name,omitempty" jsonschema:"Log file name for log_file action (get names from logs action)"`
-	UserID       string `json:"user_id,omitempty" jsonschema:"User ID (not a username; from jellyfin_users list): whose history for playback_history, and only entries by this user for activity_log"`
-	ItemID       string `json:"item_id,omitempty" jsonschema:"For activity_log: only entries about this item (a Jellyfin item ID)"`
-	VerifiedOnly *bool  `json:"verified_only,omitempty" jsonschema:"For playback_history: only return items with verified playback sessions (default true). Set to false to include items manually marked as watched."`
-	LogType      string `json:"log_type,omitempty" jsonschema:"Filter for logs action, exactly one of: main (server logs only, default), ffmpeg (transcode logs only), all (everything)"`
-	Severity     string `json:"severity,omitempty" jsonschema:"For log_file, exactly one of: all (default), warn (warnings), error (errors and fatal errors), or warn+error. For activity_log: only entries of these levels, one or several separated by commas, such as Warning,Error,Critical (levels: Trace, Debug, Information, Warning, Error, Critical, None)"`
-	MinDate      string `json:"min_date,omitempty" jsonschema:"For activity_log and log_file: only entries on or after this date. A date such as 2024-01-01 starts at midnight in the server's time zone, the one the server instructions state; an RFC 3339 timestamp such as 2024-01-01T18:00:00Z is exact"`
-	MaxDate      string `json:"max_date,omitempty" jsonschema:"For activity_log and log_file: only entries on or before this date. A date such as 2024-01-31 includes that whole day in the server's time zone; an RFC 3339 timestamp is exact"`
-	Contains     string `json:"contains,omitempty" jsonschema:"For log_file: only entries whose text, including an exception's message and stack trace, contains this, ignoring case (such as SqliteException or a title)"`
-	Type         string `json:"type,omitempty" jsonschema:"For activity_log: only entries whose type contains this, ignoring case (such as SessionStarted, PlaybackStopped for video and audio, TaskCompleted, AuthenticationFailed)"`
-	SortBy       string `json:"sort_by,omitempty" jsonschema:"For activity_log: date (default), name, type, or severity"`
-	SortOrder    string `json:"sort_order,omitempty" jsonschema:"For activity_log: descending (the default for date and severity) or ascending (the default for name and type)"`
-}
-
-type SystemControlInput struct {
-	Action  string `json:"action" jsonschema:"Action: restart (restart the Jellyfin server), shutdown (stop the server completely)"`
-	Confirm *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm restart or shutdown. Set to true only after the user agreed to the warning this tool returned"`
+	Action     string `json:"action" jsonschema:"Diagnostic action"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Max entries (1-500): activity_log (default 50), logs (default 25), log_file (default 100)"`
+	StartIndex *int   `json:"start_index,omitempty" jsonschema:"0-based offset for activity_log paging"`
+	Name       string `json:"name,omitempty" jsonschema:"Log file name for log_file (list with logs)"`
+	UserID     string `json:"user_id,omitempty" jsonschema:"Username or user ID for activity_log"`
+	HasUserID  *bool  `json:"has_user_id,omitempty" jsonschema:"activity_log: false for system events, true for user events"`
+	ItemID     string `json:"item_id,omitempty" jsonschema:"32-hex item ID for activity_log"`
+	LogType    string `json:"log_type,omitempty" jsonschema:"Filter for logs: main (default), ffmpeg, or all"`
+	Severity   string `json:"severity,omitempty" jsonschema:"log_file: all, warn, error, warn+error. activity_log: warn+error, error, or Information,Warning,Error,Critical"`
+	MinDate    string `json:"min_date,omitempty" jsonschema:"Start YYYY-MM-DD or RFC 3339"`
+	MaxDate    string `json:"max_date,omitempty" jsonschema:"End YYYY-MM-DD or RFC 3339"`
+	Days       *int   `json:"days,omitempty" jsonschema:"Lookback days from local midnight for activity_log (7 = past week)"`
+	Contains   string `json:"contains,omitempty" jsonschema:"Case-insensitive text search for log_file or activity_log"`
+	Type       string `json:"type,omitempty" jsonschema:"Event code for activity_log (PlaybackStopped, AuthenticationFailed; NOT text search, use contains)"`
+	SortBy     string `json:"sort_by,omitempty" jsonschema:"Sort field for activity_log (default date)"`
+	SortOrder  string `json:"sort_order,omitempty" jsonschema:"Sort direction for activity_log"`
 }
 
 type UsersInput struct {
-	Action           string   `json:"action" jsonschema:"Action: list, get, create, delete, update_policy (permissions), update_password, update_config (per-user preferences), qc_status (Quick Connect enabled?), qc_initiate (starts Quick Connect for this API client, which is rarely useful; to sign in a device, ask the user for the code the device shows and use qc_authorize), qc_authorize (authorize the Quick Connect code a device shows)"`
-	UserID           string   `json:"user_id,omitempty" jsonschema:"User ID (required for get, delete, update_policy, update_password, update_config)"`
-	Username         string   `json:"username,omitempty" jsonschema:"Username (required for create)"`
-	Password         string   `json:"password,omitempty" jsonschema:"Password (for create or update_password)"`
-	IsAdmin          *bool    `json:"is_admin,omitempty" jsonschema:"Grant admin privileges (for update_policy)"`
-	IsDisabled       *bool    `json:"is_disabled,omitempty" jsonschema:"Disable user account (for update_policy)"`
-	EnableAllFolders *bool    `json:"enable_all_folders,omitempty" jsonschema:"Access all libraries (for update_policy)"`
-	EnabledFolderIDs []string `json:"enabled_folder_ids,omitempty" jsonschema:"Library IDs user can access (for update_policy when enable_all_folders is false)"`
-	Confirm          *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete, update_policy, update_password, qc_authorize, or update_config with config. Set to true only after the user agreed to the warning this tool returned"`
-	Config           any      `json:"config,omitempty" jsonschema:"Advanced, for update_config: the complete raw UserConfiguration object in Jellyfin's PascalCase form. It replaces the user's whole configuration, overrides the other preference fields, and asks the user to confirm. get does not return this object; prefer subtitle_language, audio_language, and play_default_audio"`
-	Code             string   `json:"code,omitempty" jsonschema:"Quick Connect code for qc_authorize"`
-	SubtitleLanguage string   `json:"subtitle_language,omitempty" jsonschema:"Preferred subtitle language for update_config (ISO 639 code)"`
-	AudioLanguage    string   `json:"audio_language,omitempty" jsonschema:"Preferred audio language for update_config (ISO 639 code)"`
-	PlayDefaultAudio *bool    `json:"play_default_audio,omitempty" jsonschema:"Play default audio track for update_config"`
+	Action           string         `json:"action"`
+	UserID           string         `json:"user_id,omitempty" jsonschema:"Username or user ID"`
+	Username         string         `json:"username,omitempty" jsonschema:"Username for create"`
+	NewName          string         `json:"new_name,omitempty" jsonschema:"New username for rename"`
+	Password         string         `json:"password,omitempty" jsonschema:"Password for create or update_password"`
+	CurrentPassword  string         `json:"current_password,omitempty" jsonschema:"Current password when changing own password"`
+	ResetPassword    *bool          `json:"reset_password,omitempty" jsonschema:"Set true on update_password to clear password"`
+	IsAdmin          *bool          `json:"is_admin,omitempty" jsonschema:"Admin flag for update_policy"`
+	IsDisabled       *bool          `json:"is_disabled,omitempty" jsonschema:"Disable flag for update_policy"`
+	EnableAllFolders *bool          `json:"enable_all_folders,omitempty" jsonschema:"Access all libraries"`
+	EnabledFolderIDs []string       `json:"enabled_folder_ids,omitempty" jsonschema:"Library names or IDs replacing allowed libraries"`
+	Policy           map[string]any `json:"policy,omitempty" jsonschema:"PascalCase UserPolicy object merged on update_policy (EnableContentDownloading, EnableRemoteAccess, MaxParentalRating, BlockUnratedItems, BlockedTags, AllowedTags, AccessSchedules, MaxActiveSessions, RemoteClientBitrateLimit, EnableAllDevices, EnabledDevices, EnableLiveTvAccess, EnableLiveTvManagement)"`
+	Confirm          *bool          `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete, rename, update_policy, update_password, qc_authorize, or update_config (with config); never set true before CONFIRMATION REQUIRED"`
+	Config           map[string]any `json:"config,omitempty" jsonschema:"PascalCase UserConfiguration object for update_config (use policy on update_policy for permissions)"`
+	Code             string         `json:"code,omitempty" jsonschema:"6-digit device code for qc_authorize"`
+	SubtitleLanguage string         `json:"subtitle_language,omitempty" jsonschema:"Subtitle ISO 639-2 code or language name"`
+	AudioLanguage    string         `json:"audio_language,omitempty" jsonschema:"Audio ISO 639-2 code or language name"`
+	PlayDefaultAudio *bool          `json:"play_default_audio,omitempty" jsonschema:"Play default audio track"`
 }
 
 type LibraryManageInput struct {
-	Action          string `json:"action" jsonschema:"Action: scan (scan all libraries, or one item or path), refresh_item (re-fetch metadata for an item and everything under it), delete_item (permanently delete), list_folders (list libraries), add_folder (create library), remove_folder (delete library), add_path (add media path), remove_path (remove media path), rename_folder (rename library), update_options (set library options), browse_drives (list server drives), browse_directory (browse server filesystem)"`
-	ItemID          string `json:"item_id,omitempty" jsonschema:"Item ID for scan (a library, folder, or item to scan right away), refresh_item, or delete_item"`
-	FolderName      string `json:"folder_name,omitempty" jsonschema:"Library name (not ID) for add_folder, remove_folder, rename_folder (current name), add_path, remove_path, and update_options"`
-	NewName         string `json:"new_name,omitempty" jsonschema:"New library name for rename_folder"`
-	CollectionType  string `json:"collection_type,omitempty" jsonschema:"Type for add_folder: movies, tvshows, music, musicvideos, homevideos, boxsets, books, mixed"`
-	Path            string `json:"path,omitempty" jsonschema:"Filesystem path as the Jellyfin server sees it, for scan (a file or folder inside a library folder that changed), add_folder (the library's first media path; a library scan is requested), add_path, remove_path, or browse_directory"`
-	LibraryOptions  any    `json:"library_options,omitempty" jsonschema:"For update_options: the complete LibraryOptions object from list_folders, edited. It replaces all of the library's options and asks the user to confirm"`
-	ReplaceMetadata *bool  `json:"replace_all_metadata,omitempty" jsonschema:"For refresh_item: replace all metadata, including edits, instead of filling in what is missing (default false)"`
-	ReplaceImages   *bool  `json:"replace_all_images,omitempty" jsonschema:"For refresh_item: replace all images instead of adding missing ones (default false)"`
-	Confirm         *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete_item, remove_folder, remove_path, or update_options. Set to true only after the user agreed to the warning this tool returned"`
-}
-
-type TasksInput struct {
-	Action   string `json:"action" jsonschema:"Action: list (all scheduled tasks with status), get (task details), start (run a task now), stop (cancel running task), set_triggers (replace task triggers; asks the user to confirm)"`
-	TaskID   string `json:"task_id,omitempty" jsonschema:"Task ID from list, not the task name (required for get, start, stop, set_triggers)"`
-	Triggers any    `json:"triggers,omitempty" jsonschema:"Array of trigger objects for set_triggers, replacing all of the task's triggers. Types: DailyTrigger, WeeklyTrigger, IntervalTrigger, StartupTrigger; times and intervals are in ticks (10,000,000 ticks = 1 second). Use 'get' first to see the current format"`
-	Confirm  *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm set_triggers. Set to true only after the user agreed to the warning this tool returned"`
+	Action              string         `json:"action" jsonschema:"Library, scan, item, or folder action"`
+	ItemID              string         `json:"item_id,omitempty" jsonschema:"Library/item name or ID"`
+	ItemIDs             []string       `json:"item_ids,omitempty" jsonschema:"Batch IDs/titles for delete_item"`
+	FolderName          string         `json:"folder_name,omitempty" jsonschema:"Library name or ID (required on folder/path/options; optional filter on list_folders)"`
+	NewName             string         `json:"new_name,omitempty" jsonschema:"New name for rename_folder"`
+	CollectionType      string         `json:"collection_type,omitempty" jsonschema:"add_folder (default mixed) or available_options"`
+	Path                string         `json:"path,omitempty" jsonschema:"Server path"`
+	Paths               []string       `json:"paths,omitempty" jsonschema:"Initial paths for add_folder"`
+	LibraryOptions      map[string]any `json:"library_options,omitempty" jsonschema:"PascalCase LibraryOptions (EnableRealtimeMonitor; TypeOptions merges by Type)"`
+	MetadataRefreshMode string         `json:"metadata_refresh_mode,omitempty" jsonschema:"Default FullRefresh; None skips metadata"`
+	ImageRefreshMode    string         `json:"image_refresh_mode,omitempty" jsonschema:"Default FullRefresh; None skips images"`
+	RegenerateTrickplay *bool          `json:"regenerate_trickplay,omitempty" jsonschema:"Rebuild trickplay"`
+	ReplaceMetadata     *bool          `json:"replace_all_metadata,omitempty" jsonschema:"Overwrite metadata (false fills missing)"`
+	ReplaceImages       *bool          `json:"replace_all_images,omitempty" jsonschema:"Overwrite images (false fills missing)"`
+	RefreshLibrary      *bool          `json:"refresh_library,omitempty" jsonschema:"Start scan after folder/path change"`
+	IncludeFiles        *bool          `json:"include_files,omitempty" jsonschema:"Default true"`
+	IncludeDirectories  *bool          `json:"include_directories,omitempty" jsonschema:"Default true"`
+	Confirm             *bool          `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete_item, remove_*, rename_folder, update_options, or replace_all_*; never set true before CONFIRMATION REQUIRED"`
 }
 
 type PluginsInput struct {
-	Action      string `json:"action" jsonschema:"Action: list (installed plugins), enable, disable, uninstall, get_config (plugin configuration), update_config (set plugin config; asks the user to confirm), list_packages (available packages from repositories), install, list_repos (plugin repositories), set_repos (replace all repositories; asks the user to confirm)"`
-	PluginID    string `json:"plugin_id,omitempty" jsonschema:"Plugin ID (for enable, disable, uninstall, get_config, update_config)"`
-	Version     string `json:"version,omitempty" jsonschema:"Plugin version (required for enable, disable, and uninstall; optional for install)"`
-	PackageName string `json:"package_name,omitempty" jsonschema:"Package name for install"`
-	RepoURL     string `json:"repository_url,omitempty" jsonschema:"Repository URL for install"`
-	Confirm     *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm uninstall, update_config, or set_repos. Set to true only after the user agreed to the warning this tool returned"`
-	Config      any    `json:"config,omitempty" jsonschema:"Plugin configuration object for update_config. Use get_config first to see the current format."`
-	Repos       any    `json:"repos,omitempty" jsonschema:"Array of {Name, Url} objects for set_repos, replacing all repositories. Use list_repos first, then send back the edited array"`
+	Action       string           `json:"action" jsonschema:"Plugin or repository action"`
+	PluginID     string           `json:"plugin_id,omitempty" jsonschema:"Plugin GUID or name from list (enable, disable, uninstall, get_config, update_config, cancel_install; optional filter on list_packages)"`
+	Version      string           `json:"version,omitempty" jsonschema:"Plugin version (optional on enable, disable, or uninstall when one version is installed; optional on install to pick a version or roll back)"`
+	PackageName  string           `json:"package_name,omitempty" jsonschema:"Package name (required on install; package name or ID on cancel_install; optional name filter on list_packages)"`
+	AssemblyGUID string           `json:"assembly_guid,omitempty" jsonschema:"Optional catalog GUID to disambiguate same-named packages on install or target cancel_install"`
+	RepoURL      string           `json:"repository_url,omitempty" jsonschema:"Repository manifest URL (optional source on install; optional URL or repository name filter on list_packages)"`
+	Confirm      *bool            `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm disable, uninstall, install, cancel_install, update_config, or set_repos; never set true before CONFIRMATION REQUIRED"`
+	Config       map[string]any   `json:"config,omitempty" jsonschema:"Fields merged into plugin config on update_config (omit redacted fields)"`
+	Repos        []map[string]any `json:"repos,omitempty" jsonschema:"Full [{Name, Url, Enabled}] array replacing repositories on set_repos (unique http/https Url per entry; Enabled defaults to true)"`
+}
+
+// PluginRepoEntry is a validated, normalized plugin repository entry for POST /Repositories.
+type PluginRepoEntry struct {
+	Name    string `json:"Name"`
+	URL     string `json:"Url"`
+	Enabled bool   `json:"Enabled"`
+}
+
+// ToMap converts the entry into the PascalCase map expected by Jellyfin's /Repositories endpoint.
+func (r PluginRepoEntry) ToMap() map[string]any {
+	return map[string]any{
+		"Name":    r.Name,
+		"Url":     r.URL,
+		"Enabled": r.Enabled,
+	}
 }
 
 type LiveTVInput struct {
-	Action    string `json:"action" jsonschema:"Action: channels (list channels), channel (channel details), programs (current/upcoming), recommended (recommended programs), guide_info (TV guide metadata), tuners (configured tuner hosts)"`
-	ChannelID string `json:"channel_id,omitempty" jsonschema:"Channel ID (required for channel action, optional for programs)"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum results (default 500 for channels, 200 for programs, 100 for recommended)"`
+	Action                string         `json:"action"`
+	ChannelID             string         `json:"channel_id,omitempty" jsonschema:"Channel ID, number ('7.1'), or name"`
+	ChannelIDs            []string       `json:"channel_ids,omitempty" jsonschema:"Channel IDs, numbers, or names (programs)"`
+	ProgramID             string         `json:"program_id,omitempty"`
+	RecordingID           string         `json:"recording_id,omitempty"`
+	TimerID               string         `json:"timer_id,omitempty" jsonschema:"Timer or series rule ID"`
+	SeriesTimerID         string         `json:"series_timer_id,omitempty"`
+	UserID                string         `json:"user_id,omitempty"`
+	Query                 string         `json:"query,omitempty" jsonschema:"Title substring filter"`
+	Type                  string         `json:"type,omitempty" jsonschema:"TV or Radio"`
+	IsFavorite            *bool          `json:"is_favorite,omitempty" jsonschema:"Filter channels only (mark with my-media)"`
+	IsAiring              *bool          `json:"is_airing,omitempty"`
+	HasAired              *bool          `json:"has_aired,omitempty"`
+	MinStartDate          string         `json:"min_start_date,omitempty" jsonschema:"RFC 3339 or 'YYYY-MM-DD HH:MM'"`
+	MaxStartDate          string         `json:"max_start_date,omitempty" jsonschema:"With min_end_date=A, overlaps [A,B]"`
+	MinEndDate            string         `json:"min_end_date,omitempty"`
+	MaxEndDate            string         `json:"max_end_date,omitempty"`
+	IsMovie               *bool          `json:"is_movie,omitempty"`
+	IsSeries              *bool          `json:"is_series,omitempty"`
+	IsNews                *bool          `json:"is_news,omitempty"`
+	IsSports              *bool          `json:"is_sports,omitempty"`
+	IsInProgress          *bool          `json:"is_in_progress,omitempty"`
+	StartIndex            *int           `json:"start_index,omitempty"`
+	Limit                 int            `json:"limit,omitempty"`
+	SortBy                string         `json:"sort_by,omitempty"`
+	SortOrder             string         `json:"sort_order,omitempty"`
+	Name                  string         `json:"name,omitempty"`
+	StartDate             string         `json:"start_date,omitempty" jsonschema:"Manual timer start ('YYYY-MM-DD HH:MM')"`
+	EndDate               string         `json:"end_date,omitempty" jsonschema:"Manual timer end"`
+	PostPaddingSeconds    *int           `json:"post_padding_seconds,omitempty"`
+	Priority              *int           `json:"priority,omitempty"`
+	KeepUpTo              *int           `json:"keep_up_to,omitempty"`
+	RecordNewOnly         *bool          `json:"record_new_only,omitempty"`
+	SkipEpisodesInLibrary *bool          `json:"skip_episodes_in_library,omitempty"`
+	Options               map[string]any `json:"options,omitempty" jsonschema:"Map: pre_padding_seconds, is_pre_padding_required, is_post_padding_required, keep_until, record_any_time, record_any_channel, days, day_pattern, genres, is_kids, status, is_active, is_scheduled"`
+	Confirm               *bool          `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete_recording, cancel_*, or update_*; set on follow-up turn after CONFIRMATION REQUIRED"`
 }
 
-type RecordingsInput struct {
-	Action      string `json:"action" jsonschema:"Action: list (recordings), delete, timers (scheduled recordings), create_timer (schedule from program), cancel_timer, series_timers (series rules), create_series_timer, cancel_series_timer"`
-	RecordingID string `json:"recording_id,omitempty" jsonschema:"Recording ID for delete"`
-	TimerID     string `json:"timer_id,omitempty" jsonschema:"Timer ID for cancel_timer or cancel_series_timer"`
-	ProgramID   string `json:"program_id,omitempty" jsonschema:"Program ID for create_timer or create_series_timer"`
-	Confirm     *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete, cancel_timer, or cancel_series_timer. Set to true only after the user agreed to the warning this tool returned"`
+// LiveTVTimerOptions holds validated fields decoded from LiveTVInput.Options.
+type LiveTVTimerOptions struct {
+	IsKids                *bool    `json:"is_kids,omitempty"`
+	Genres                []string `json:"genres,omitempty"`
+	Status                string   `json:"status,omitempty"`
+	IsActive              *bool    `json:"is_active,omitempty"`
+	IsScheduled           *bool    `json:"is_scheduled,omitempty"`
+	PrePaddingSeconds     *int     `json:"pre_padding_seconds,omitempty"`
+	IsPrePaddingRequired  *bool    `json:"is_pre_padding_required,omitempty"`
+	IsPostPaddingRequired *bool    `json:"is_post_padding_required,omitempty"`
+	KeepUntil             string   `json:"keep_until,omitempty"`
+	RecordAnyTime         *bool    `json:"record_any_time,omitempty"`
+	RecordAnyChannel      *bool    `json:"record_any_channel,omitempty"`
+	Days                  []string `json:"days,omitempty"`
+	DayPattern            string   `json:"day_pattern,omitempty"`
+	PostPaddingSeconds    *int     `json:"post_padding_seconds,omitempty"`
+	Priority              *int     `json:"priority,omitempty"`
+	KeepUpTo              *int     `json:"keep_up_to,omitempty"`
+	RecordNewOnly         *bool    `json:"record_new_only,omitempty"`
+	SkipEpisodesInLibrary *bool    `json:"skip_episodes_in_library,omitempty"`
 }
 
 // --- Metadata & Content ---
 
 type MetadataInput struct {
-	Action          string   `json:"action" jsonschema:"Action: search (find metadata online), apply (apply search result), update (edit item fields), batch_update (update multiple items), editor_info (available metadata fields), external_ids (provider ID types)"`
-	ItemID          string   `json:"item_id,omitempty" jsonschema:"Item ID (required for apply, update, editor_info, external_ids)"`
-	ItemIDs         []string `json:"item_ids,omitempty" jsonschema:"Multiple item IDs for batch_update (max 50); batch_update writes the same values to every item"`
-	SearchType      string   `json:"search_type,omitempty" jsonschema:"Type for search (required): Movie, Series, Person, Book, BoxSet, MusicAlbum, MusicArtist"`
-	SearchQuery     string   `json:"search_query,omitempty" jsonschema:"Search text (required for search)"`
-	SearchYear      *int     `json:"search_year,omitempty" jsonschema:"Year to narrow search results"`
-	ProviderName    string   `json:"provider_name,omitempty" jsonschema:"Provider ID key for apply, taken from a search result's provider_ids (such as Tmdb, Imdb, Tvdb), not a provider display name such as TheMovieDb"`
-	ProviderID      string   `json:"provider_id,omitempty" jsonschema:"Provider-specific ID for apply"`
-	Name            string   `json:"name,omitempty" jsonschema:"New name for update or batch_update"`
-	Overview        string   `json:"overview,omitempty" jsonschema:"New overview text for update or batch_update"`
-	Genres          []string `json:"genres,omitempty" jsonschema:"Genres for update or batch_update. Replaces the item's entire genre list; include the existing genres to keep them"`
-	Tags            []string `json:"tags,omitempty" jsonschema:"Tags for update or batch_update. Replaces the item's entire tag list; include the existing tags to keep them"`
-	Studios         []string `json:"studios,omitempty" jsonschema:"Studio names for update or batch_update. Replaces the item's entire studio list"`
-	Year            *int     `json:"production_year,omitempty" jsonschema:"Production year for update or batch_update"`
-	CommunityRating *float64 `json:"community_rating,omitempty" jsonschema:"Community rating for update/batch_update (0.0 to 10.0)"`
-	OfficialRating  string   `json:"official_rating,omitempty" jsonschema:"Content rating for update/batch_update (such as G, PG, PG-13, R, TV-MA)"`
-	SortName        string   `json:"sort_name,omitempty" jsonschema:"Custom sort name for update/batch_update"`
-	LockedFields    []string `json:"locked_fields,omitempty" jsonschema:"Fields to lock from automatic updates, for update or batch_update (such as Name, Overview, Genres). Replaces the item's entire locked list"`
-	DryRun          *bool    `json:"dry_run,omitempty" jsonschema:"Preview the fields update or batch_update would write without applying them. Defaults to true for batch_update and false for update; set to false to apply, and the user is asked to confirm."`
-	Confirm         *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm apply, update, or batch_update. Set to true only after the user agreed to the warning this tool returned"`
+	Action                   string            `json:"action"`
+	ItemID                   string            `json:"item_id,omitempty"`
+	ItemIDs                  []string          `json:"item_ids,omitempty" jsonschema:"batch_update (<=50) or merge_versions (2+)"`
+	SearchType               string            `json:"search_type,omitempty" jsonschema:"Book|BoxSet|Movie|MusicAlbum|MusicArtist|MusicVideo|Person|Series|Trailer"`
+	SearchQuery              string            `json:"search_query,omitempty"`
+	SearchYear               *int              `json:"search_year,omitempty"`
+	SearchLanguage           string            `json:"search_language,omitempty"`
+	IncludeDisabledProviders *bool             `json:"include_disabled_providers,omitempty"`
+	ProviderName             string            `json:"provider_name,omitempty"`
+	ProviderID               string            `json:"provider_id,omitempty"`
+	ProviderIDs              map[string]string `json:"provider_ids,omitempty" jsonschema:"search/apply; update merges (empty removes, {} clears)"`
+	ReplaceAllImages         *bool             `json:"replace_all_images,omitempty" jsonschema:"apply default true; false keeps posters"`
+	ContentType              string            `json:"content_type,omitempty" jsonschema:"Folder override from editor_info"`
+	Name                     string            `json:"name,omitempty"`
+	Overview                 string            `json:"overview,omitempty"`
+	Genres                   []string          `json:"genres,omitempty" jsonschema:"Replaces full list ([] clears)"`
+	Tags                     []string          `json:"tags,omitempty" jsonschema:"Replaces full list ([] clears)"`
+	Studios                  []string          `json:"studios,omitempty" jsonschema:"Replaces full list ([] clears)"`
+	Year                     *int              `json:"production_year,omitempty"`
+	CommunityRating          *float64          `json:"community_rating,omitempty" jsonschema:"0-10"`
+	OfficialRating           string            `json:"official_rating,omitempty"`
+	SortName                 string            `json:"sort_name,omitempty"`
+	DisplayOrder             string            `json:"display_order,omitempty" jsonschema:"Series: aired|dvd|absolute; BoxSet: PremiereDate|SortName"`
+	LockData                 *bool             `json:"lock_data,omitempty"`
+	LockedFields             []string          `json:"locked_fields,omitempty" jsonschema:"Cast|Genres|ProductionLocations|Studios|Tags|Name|Overview|Runtime|OfficialRating ([] clears)"`
+	Fields                   map[string]any    `json:"fields,omitempty" jsonschema:"Map: add_tags, remove_tags, add_genres, remove_genres, add_studios, remove_studios (per-item deltas), original_title, tagline, premiere_date, end_date, critic_rating, custom_rating, people, artists, album_artists, index_number, parent_index_number, airs_before_season_number, airs_after_season_number, airs_before_episode_number, video_3d_format, preferred_metadata_language, preferred_metadata_country_code"`
+	DryRun                   *bool             `json:"dry_run,omitempty" jsonschema:"Preview only (default false update, true batch_update; pass false without confirm to prompt)"`
+	Confirm                  *bool             `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm; never set true before CONFIRMATION REQUIRED"`
+}
+
+// MetadataPersonCredit represents a validated cast or crew credit entry in MetadataExtraFields.People.
+type MetadataPersonCredit struct {
+	Name string `json:"Name"`
+	Type string `json:"Type,omitempty"`
+	Role string `json:"Role,omitempty"`
+}
+
+// MetadataExtraFields holds validated fields decoded from MetadataInput.Fields.
+type MetadataExtraFields struct {
+	AddGenres                    []string               `json:"add_genres,omitempty"`
+	RemoveGenres                 []string               `json:"remove_genres,omitempty"`
+	AddTags                      []string               `json:"add_tags,omitempty"`
+	RemoveTags                   []string               `json:"remove_tags,omitempty"`
+	AddStudios                   []string               `json:"add_studios,omitempty"`
+	RemoveStudios                []string               `json:"remove_studios,omitempty"`
+	OriginalTitle                string                 `json:"original_title,omitempty"`
+	Tagline                      string                 `json:"tagline,omitempty"`
+	People                       []MetadataPersonCredit `json:"people,omitempty"`
+	Artists                      []string               `json:"artists,omitempty"`
+	AlbumArtists                 []string               `json:"album_artists,omitempty"`
+	PremiereDate                 string                 `json:"premiere_date,omitempty"`
+	EndDate                      string                 `json:"end_date,omitempty"`
+	CriticRating                 *float64               `json:"critic_rating,omitempty"`
+	CustomRating                 string                 `json:"custom_rating,omitempty"`
+	IndexNumber                  *int                   `json:"index_number,omitempty"`
+	ParentIndexNumber            *int                   `json:"parent_index_number,omitempty"`
+	AirsBeforeSeasonNumber       *int                   `json:"airs_before_season_number,omitempty"`
+	AirsAfterSeasonNumber        *int                   `json:"airs_after_season_number,omitempty"`
+	AirsBeforeEpisodeNumber      *int                   `json:"airs_before_episode_number,omitempty"`
+	Video3DFormat                string                 `json:"video_3d_format,omitempty"`
+	PreferredMetadataLanguage    string                 `json:"preferred_metadata_language,omitempty"`
+	PreferredMetadataCountryCode string                 `json:"preferred_metadata_country_code,omitempty"`
 }
 
 type SubtitlesLyricsInput struct {
-	Action            string   `json:"action" jsonschema:"Action: search_subtitles, download_subtitle, delete_subtitle, batch_download_subtitles (search and download for multiple items), upload_subtitle (upload subtitle file as base64), get_lyrics, search_lyrics, download_lyrics, delete_lyrics"`
-	ItemID            string   `json:"item_id,omitempty" jsonschema:"Media item ID (required for every action except batch_download_subtitles)"`
-	ItemIDs           []string `json:"item_ids,omitempty" jsonschema:"Multiple item IDs for batch_download_subtitles (max 25)"`
-	Language          string   `json:"language,omitempty" jsonschema:"Language code for search_subtitles and batch_download_subtitles (such as en, es, fr, de; default en). batch_download_subtitles downloads the first search result for each item"`
-	SubtitleID        string   `json:"subtitle_id,omitempty" jsonschema:"Subtitle ID from search results (for download_subtitle)"`
-	LyricID           string   `json:"lyric_id,omitempty" jsonschema:"Lyric ID from search results (for download_lyrics)"`
-	SubtitleIndex     *int     `json:"subtitle_index,omitempty" jsonschema:"For delete_subtitle: the index of an external subtitle track (is_external in jellyfin_get_item subtitle_streams); tracks inside the media file cannot be deleted"`
-	SubtitleData      string   `json:"subtitle_data,omitempty" jsonschema:"Base64-encoded subtitle file content for upload_subtitle (at most 20 MiB decoded)"`
-	SubtitleFormat    string   `json:"subtitle_format,omitempty" jsonschema:"Subtitle format for upload_subtitle: one of ass, mks, sami, smi, srt, ssa, sub, sup, vtt"`
-	SubtitleLanguage  string   `json:"subtitle_language,omitempty" jsonschema:"Three-letter language code for upload_subtitle (such as eng, spa, fre; default eng)"`
-	IsForced          *bool    `json:"is_forced,omitempty" jsonschema:"Mark subtitle as forced for upload_subtitle"`
-	IsHearingImpaired *bool    `json:"is_hearing_impaired,omitempty" jsonschema:"Mark subtitle as hearing impaired (SDH) for upload_subtitle"`
-	Confirm           *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete_subtitle, delete_lyrics, or batch_download_subtitles. Set to true only after the user agreed to the warning this tool returned"`
+	Action              string   `json:"action" jsonschema:"Subtitle or lyric action"`
+	ItemID              string   `json:"item_id,omitempty" jsonschema:"32-hex item ID (omit on preview_remote_*, fallback_fonts, batch_download_subtitles)"`
+	ItemIDs             []string `json:"item_ids,omitempty" jsonschema:"Video IDs for batch_download_subtitles (max 25)"`
+	Language            string   `json:"language,omitempty" jsonschema:"Language code (en/eng, default en)"`
+	IsPerfectMatch      *bool    `json:"is_perfect_match,omitempty" jsonschema:"Exact hash-match filter"`
+	ExcludeAITranslated *bool    `json:"exclude_ai_translated,omitempty" jsonschema:"Skip AI/machine translations"`
+	SubtitleID          string   `json:"subtitle_id,omitempty" jsonschema:"Remote ID from search_subtitles"`
+	LyricID             string   `json:"lyric_id,omitempty" jsonschema:"Remote ID from search_lyrics"`
+	SubtitleIndex       *int     `json:"subtitle_index,omitempty" jsonschema:"0-based stream index (get_subtitle, delete_subtitle)"`
+	MediaSourceID       string   `json:"media_source_id,omitempty" jsonschema:"Media source ID for get_subtitle"`
+	StartSeconds        *int     `json:"start_seconds,omitempty" jsonschema:"Start seconds for get_subtitle (defaults end +120s)"`
+	EndSeconds          *int     `json:"end_seconds,omitempty" jsonschema:"End seconds for get_subtitle"`
+	StartPositionTicks  *int64   `json:"start_position_ticks,omitempty" jsonschema:"Start ticks"`
+	EndPositionTicks    *int64   `json:"end_position_ticks,omitempty" jsonschema:"End ticks"`
+	SubtitleData        string   `json:"subtitle_data,omitempty" jsonschema:"Base64 subtitle for upload_subtitle (at most 20 MiB)"`
+	SubtitleFormat      string   `json:"subtitle_format,omitempty" jsonschema:"ass, mks, sami, smi, srt, ssa, sub, sup, or vtt"`
+	SubtitleLanguage    string   `json:"subtitle_language,omitempty" jsonschema:"ISO 639-2 code for upload_subtitle (default eng)"`
+	IsForced            *bool    `json:"is_forced,omitempty" jsonschema:"Forced flag"`
+	IsHearingImpaired   *bool    `json:"is_hearing_impaired,omitempty" jsonschema:"SDH flag"`
+	FileName            string   `json:"file_name,omitempty" jsonschema:".lrc/.txt name for upload_lyrics"`
+	LyricData           string   `json:"lyric_data,omitempty" jsonschema:"Text or base64 lyrics"`
+	Confirm             *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete_subtitle, delete_lyrics, or batch_download_subtitles; never set true before CONFIRMATION REQUIRED"`
 }
 
 type ImagesInput struct {
-	Action     string `json:"action" jsonschema:"Action: list (images for item), get_url (direct image URL), remote_list (browse online images), remote_download (download remote image), upload (upload image from base64 data)"`
-	ItemID     string `json:"item_id" jsonschema:"Item ID"`
-	ImageType  string `json:"image_type,omitempty" jsonschema:"Image type: Primary, Backdrop, Logo, Thumb, Banner, Art, Disc, Box, Screenshot, Menu, Chapter, BoxRear, or Profile (default Primary)"`
-	Provider   string `json:"provider_name,omitempty" jsonschema:"Provider for remote_list (such as TheMovieDb)"`
-	ImageURL   string `json:"image_url,omitempty" jsonschema:"Remote image URL for remote_download"`
-	ImageIndex *int   `json:"image_index,omitempty" jsonschema:"For get_url: index among several images of the same type (default 0)"`
-	ImageData  string `json:"image_data,omitempty" jsonschema:"Base64-encoded image file for upload (JPEG, PNG, WebP, GIF, or BMP; at most 20 MiB decoded)"`
+	Action              string `json:"action" jsonschema:"Image action"`
+	ItemID              string `json:"item_id" jsonschema:"32-hex Jellyfin item ID (not a title; from jellyfin_search or jellyfin_browse when find-media is enabled)"`
+	ImageType           string `json:"image_type,omitempty" jsonschema:"Slot (Primary=poster or episode thumbnail, Art=clearart, Logo=clearlogo, Thumb=landscape; pass Primary for posters; omit on list/remote_list for all types; default Primary, or Backdrop on reorder)"`
+	Provider            string `json:"provider_name,omitempty" jsonschema:"Exact provider for remote_list (TheMovieDb, FanArt, TheTVDB; pass FanArt for fanart.tv; never substitute another provider; omit for all)"`
+	IncludeAllLanguages *bool  `json:"include_all_languages,omitempty" jsonschema:"Include non-server languages on remote_list (default false returns server language + textless)"`
+	StartIndex          *int   `json:"start_index,omitempty" jsonschema:"0-based paging offset for remote_list"`
+	Limit               int    `json:"limit,omitempty" jsonschema:"Max remote_list items (1-500, default 25)"`
+	ImageURL            string `json:"image_url,omitempty" jsonschema:"HTTP(S) URL for remote_download"`
+	ImageIndex          *int   `json:"image_index,omitempty" jsonschema:"0-based slot index: required source on reorder (with new_index); default 0 on get_url, get_image, delete; target slot on indexed upload"`
+	NewIndex            *int   `json:"new_index,omitempty" jsonschema:"Required 0-based target slot index for reorder"`
+	MaxWidth            *int   `json:"max_width,omitempty" jsonschema:"Max pixel width for get_url or get_image (get_image default 512, max 2048)"`
+	MaxHeight           *int   `json:"max_height,omitempty" jsonschema:"Max pixel height for get_url or get_image"`
+	Quality             *int   `json:"quality,omitempty" jsonschema:"Optional quality 1-100 for get_url/get_image (omit unless requested)"`
+	Format              string `json:"format,omitempty" jsonschema:"Render format for get_url or get_image (Svg is get_url only)"`
+	Tag                 string `json:"tag,omitempty" jsonschema:"Omit to auto-fill current ImageTag on get_url"`
+	ImageData           string `json:"image_data,omitempty" jsonschema:"Base64 image for upload (JPEG/PNG/WebP/GIF/BMP, at most 20 MiB)"`
+	Confirm             *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete; never set true before CONFIRMATION REQUIRED"`
 }
 
 type DevicesInput struct {
-	Action   string `json:"action" jsonschema:"Action: list (connected devices), get (device info), delete (remove device), api_keys (list API keys), create_api_key, revoke_api_key"`
-	DeviceID string `json:"device_id,omitempty" jsonschema:"Device ID for get or delete"`
-	Key      string `json:"key,omitempty" jsonschema:"For revoke_api_key: the full API key token, if the user has it; api_keys shows keys masked, so app_name is the usual way"`
-	AppName  string `json:"app_name,omitempty" jsonschema:"Application name for create_api_key, or the name of the one key to revoke for revoke_api_key"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"For list: maximum results (default 50)"`
-	Days     int    `json:"days,omitempty" jsonschema:"For list: only show devices active within N days (default 30)"`
-	Confirm  *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete or revoke_api_key. Set to true only after the user agreed to the warning this tool returned"`
+	Action       string   `json:"action" jsonschema:"Device or API key action"`
+	DeviceID     string   `json:"device_id,omitempty" jsonschema:"Device ID from list for get, rename, or delete"`
+	DeviceIDs    []string `json:"device_ids,omitempty" jsonschema:"Multiple device IDs from list for batch delete"`
+	NewName      string   `json:"new_name,omitempty" jsonschema:"Custom display name for rename"`
+	UserID       string   `json:"user_id,omitempty" jsonschema:"Username or user ID filter for list"`
+	Name         string   `json:"name,omitempty" jsonschema:"Case-insensitive device, custom-name, or app substring filter for list"`
+	Key          string   `json:"key,omitempty" jsonschema:"Full API key token or masked last-4 tail (...XXXX) for revoke_api_key"`
+	AppName      string   `json:"app_name,omitempty" jsonschema:"Application name for create_api_key or revoke_api_key (case-insensitive on revoke)"`
+	DateCreated  string   `json:"date_created,omitempty" jsonschema:"Creation timestamp selector from api_keys when duplicate app_name keys exist on revoke_api_key"`
+	Limit        int      `json:"limit,omitempty" jsonschema:"Max devices for list (default 50, max 500)"`
+	Days         *int     `json:"days,omitempty" jsonschema:"Active within N days for list (default 30 when user_id and inactive_days are unset; 0 lists all registered devices including undated)"`
+	InactiveDays *int     `json:"inactive_days,omitempty" jsonschema:"Only devices idle at least N days (or with no recorded activity) for list"`
+	Confirm      *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm delete, rename, create_api_key, or revoke_api_key; call each gated action with confirm unset first so the server returns CONFIRMATION REQUIRED, and never ask in plain text first"`
 }
 
 // --- Server Management ---
 
 type ServerManageInput struct {
-	Action   string `json:"action" jsonschema:"Action: get_config (full server config, read-only here), get_config_section (read named section), update_config_section (replace a named section; asks the user to confirm), list_backups (existing backups), backup_manifest (what one backup contains), create_backup (create new backup), restore_backup (restore from backup; asks the user to confirm)"`
-	Key      string `json:"key,omitempty" jsonschema:"Config section key for get_config_section and update_config_section: encoding (transcoding), network, branding, metadata, livetv"`
-	Config   any    `json:"config,omitempty" jsonschema:"Complete config object for update_config_section; it replaces the entire section. Never build it from get_config_section output for livetv, whose URLs and credentials are redacted"`
-	FileName string `json:"file_name,omitempty" jsonschema:"For backup_manifest and restore_backup: the backup's file name, or the Path list_backups shows for it"`
-	Confirm  *bool  `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm update_config_section or restore_backup. Set to true only after the user agreed to the warning this tool returned"`
+	Action   string           `json:"action" jsonschema:"Config, backup, scheduled task, or power action"`
+	Key      string           `json:"key,omitempty" jsonschema:"Config target for get_config_section or update_config_section: 'root' (alias 'general', general ServerConfiguration settings from get_config), encoding (alias transcoding), network, branding (LoginDisclaimer, CustomCss, SplashscreenEnabled), metadata, livetv, xbmcmetadata, or database"`
+	Config   map[string]any   `json:"config,omitempty" jsonschema:"JSON object of PascalCase fields for update_config_section (update one section or 'root' per call, preview without confirm first; arrays replace the whole list; omit redacted values)"`
+	FileName string           `json:"file_name,omitempty" jsonschema:"Backup file_name or path from list_backups for backup_manifest or restore_backup"`
+	TaskID   string           `json:"task_id,omitempty" jsonschema:"Task ID, Key, or Name (case-insensitive, such as 'Scan Media Library') for get_task, start_task, stop_task, or set_task_triggers"`
+	Triggers []map[string]any `json:"triggers,omitempty" jsonschema:"Array of TaskTriggerInfo objects replacing schedule on set_task_triggers ([] for manual-only). Fields: Type ('DailyTrigger', 'WeeklyTrigger', 'IntervalTrigger', 'StartupTrigger'), DayOfWeek ('Sunday'..'Saturday' on WeeklyTrigger), TimeOfDayTicks (0..863999999999 or '04:00'), IntervalTicks (>0 ticks or '12h'), optional MaxRuntimeTicks (>0 ticks or '2h'; 1h is 36000000000, 2h is 72000000000)"`
+	Confirm  *bool            `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm update_config_section, restore_backup, stop_task, set_task_triggers, restart, or shutdown; never set true before CONFIRMATION REQUIRED"`
+}
+
+// TaskTriggerEntry is a validated, normalized scheduled-task trigger for POST /ScheduledTasks/{id}/Triggers.
+type TaskTriggerEntry struct {
+	Type            string `json:"Type"`
+	TimeOfDayTicks  *int64 `json:"TimeOfDayTicks,omitempty"`
+	IntervalTicks   *int64 `json:"IntervalTicks,omitempty"`
+	DayOfWeek       string `json:"DayOfWeek,omitempty"`
+	MaxRuntimeTicks *int64 `json:"MaxRuntimeTicks,omitempty"`
+}
+
+// ToMap converts the trigger into the PascalCase map expected by Jellyfin's /ScheduledTasks endpoint.
+func (t TaskTriggerEntry) ToMap() map[string]any {
+	out := map[string]any{"Type": t.Type}
+	if t.TimeOfDayTicks != nil {
+		out["TimeOfDayTicks"] = *t.TimeOfDayTicks
+	}
+	if t.IntervalTicks != nil {
+		out["IntervalTicks"] = *t.IntervalTicks
+	}
+	if t.DayOfWeek != "" {
+		out["DayOfWeek"] = t.DayOfWeek
+	}
+	if t.MaxRuntimeTicks != nil {
+		out["MaxRuntimeTicks"] = *t.MaxRuntimeTicks
+	}
+	return out
 }
 
 // --- Item Extras ---
 
 type ItemExtrasInput struct {
-	Action string `json:"action" jsonschema:"Action: playback_info (transcoding/direct play diagnostics), special_features (behind-the-scenes, extras), theme_songs, theme_videos, local_trailers, segments (intro/outro markers)"`
-	ItemID string `json:"item_id" jsonschema:"Item ID"`
+	Action              string   `json:"action" jsonschema:"Extra, playback diagnostic, or web download_link"`
+	ItemID              string   `json:"item_id" jsonschema:"32-hex item ID from search/browse/tv_shows (on theme_songs/theme_videos, pass the Series ID directly if a season or episode is absent)"`
+	UserID              string   `json:"user_id,omitempty" jsonschema:"Username or user ID (defaults to connected user)"`
+	MaxStreamingBitrate *int64   `json:"max_streaming_bitrate,omitempty" jsonschema:"Bitrate cap in bps for playback_info (8000000 = 8 Mbps)"`
+	AudioStreamIndex    *int     `json:"audio_stream_index,omitempty" jsonschema:"Container-wide MediaStreams audio Index for playback_info"`
+	SubtitleStreamIndex *int     `json:"subtitle_stream_index,omitempty" jsonschema:"Container-wide MediaStreams subtitle Index for playback_info (-1 turns off)"`
+	MediaSourceID       string   `json:"media_source_id,omitempty" jsonschema:"MediaSourceId for playback_info"`
+	MaxAudioChannels    *int     `json:"max_audio_channels,omitempty" jsonschema:"Max audio channels for playback_info"`
+	EnableDirectPlay    *bool    `json:"enable_direct_play,omitempty" jsonschema:"Leave unset (true); set false only to test disabling direct play"`
+	EnableDirectStream  *bool    `json:"enable_direct_stream,omitempty" jsonschema:"Leave unset (true); set false to test disabling stream copy (remux)"`
+	EnableTranscoding   *bool    `json:"enable_transcoding,omitempty" jsonschema:"Leave unset (true); set false to test disabling transcoding"`
+	InheritFromParent   *bool    `json:"inherit_from_parent,omitempty" jsonschema:"Set true on theme_songs or theme_videos to inherit parent series/season themes"`
+	ExtraType           string   `json:"extra_type,omitempty" jsonschema:"Case-insensitive ExtraType filter (DeletedScene, Featurette, BehindTheScenes, Interview, Clip, Scene, Short, Sample, Trailer)"`
+	SegmentTypes        []string `json:"segment_types,omitempty" jsonschema:"MediaSegmentType filter for segments (Intro, Outro, Recap, Preview, Commercial)"`
 }
 
-// DownloadLinkInput is the input of jellyfin_download_link.
-type DownloadLinkInput struct {
-	ItemID string `json:"item_id" jsonschema:"Item ID, from jellyfin_search or jellyfin_browse"`
-}
-
-// --- Video Management ---
-
-type VideosInput struct {
-	Action  string   `json:"action" jsonschema:"Action: merge_versions (combine multiple files as alternate versions), split_versions (undo merge)"`
-	ItemIDs []string `json:"item_ids,omitempty" jsonschema:"Item IDs to merge (2+ required for merge_versions)"`
-	ItemID  string   `json:"item_id,omitempty" jsonschema:"Item ID with alternate sources (for split_versions)"`
-	Confirm *bool    `json:"confirm,omitempty" jsonschema:"Leave unset so the user is asked to confirm merge_versions or split_versions. Set to true only after the user agreed to the warning this tool returned"`
-}
-
-// --- Analytics ---
+// --- Analytics & Playback Statistics ---
 
 type AnalyticsInput struct {
-	Action   string `json:"action" jsonschema:"Action: library_stats (counts by type), library_size (storage by type), size_report (largest items or series; defaults to Series), codec_report (codec, container, HDR, and resolution counts), never_played (unplayed items), recently_added (items added within N days), duplicate_check (matching name and year; defaults to Movie), played_status (per-user play state for item_id)"`
-	ItemID   string `json:"item_id,omitempty" jsonschema:"Item ID for played_status (series, movie, or other item; get it from search or browse)"`
-	ParentID string `json:"parent_id,omitempty" jsonschema:"Library ID to scope results (get from jellyfin_libraries); ignored by played_status"`
-	Type     string `json:"type,omitempty" jsonschema:"Item type filter. Defaults: Movie (codec_report, duplicate_check), Series (size_report), Movie,Episode (never_played). codec_report and library_size need file-bearing types (Movie, Episode, Audio, MusicVideo, or Video; comma-separated ok for codec_report)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Maximum results (default 500 for never_played and recently_added, 25 for size_report)"`
-	Days     int    `json:"days,omitempty" jsonschema:"Lookback period in days for recently_added (default 30)"`
+	Action            string `json:"action" jsonschema:"library_stats, library_size, size_report, codec_report, never_played, recently_added, or duplicate_check"`
+	ParentID          string `json:"parent_id,omitempty" jsonschema:"Library name or 32-hex library, Series, Season, or folder ID"`
+	Type              string `json:"type,omitempty" jsonschema:"Comma-separated types (library_size: Movie,Episode,Audio,MusicVideo,Video,AudioBook,Book; codec_report default Movie; size_report default Series or Movie)"`
+	Is4K              *bool  `json:"is_4k,omitempty" jsonschema:"4K only (true)"`
+	IsHD              *bool  `json:"is_hd,omitempty"`
+	MinWidth          *int   `json:"min_width,omitempty"`
+	Years             string `json:"years,omitempty" jsonschema:"Comma-separated years"`
+	Genres            string `json:"genres,omitempty" jsonschema:"Pipe/comma = OR"`
+	IsPlayed          *bool  `json:"is_played,omitempty" jsonschema:"Connected-user played filter (omit on never_played)"`
+	HasSubtitles      *bool  `json:"has_subtitles,omitempty"`
+	SubtitleLanguages string `json:"subtitle_languages,omitempty" jsonschema:"Subtitle ISO codes (12+)"`
+	VideoCodec        string `json:"video_codec,omitempty" jsonschema:"Video codec filter on library_size, size_report, or codec_report (h264, hevc, av1)"`
+	VideoRange        string `json:"video_range,omitempty" jsonschema:"HDR/SDR filter on library_size, size_report, or codec_report (HDR, DOVI, HDR10, HDR10Plus, HLG, SDR)"`
+	Limit             int    `json:"limit,omitempty" jsonschema:"Max rows (1-500): size_report (25), never_played/recently_added/duplicate_check (50), filtered codec_report (500)"`
+	Days              int    `json:"days,omitempty" jsonschema:"Lookback days from local midnight for recently_added (1-3650, default 30)"`
+	UserID            string `json:"user_id,omitempty" jsonschema:"Username/ID for never_played only (single user, not household)"`
+}
+
+type PlaybackStatsInput struct {
+	Action       string   `json:"action" jsonschema:"played_status (one title across all users), playback_history (completed/marked-played history with played_at and device; user_id='all' as admin), most_played (all-time lifetime ranking), or unwatched_by_all (unstarted/unwatched items)"`
+	UserID       string   `json:"user_id,omitempty" jsonschema:"Username/ID for playback_history (omit for connected user; 'all' as admin only for whole household; omit on played_status)"`
+	UserIDs      []string `json:"user_ids,omitempty" jsonschema:"Subset of usernames/IDs for most_played or unwatched_by_all"`
+	ItemID       string   `json:"item_id,omitempty" jsonschema:"Item title or ID for played_status or playback_history"`
+	ParentID     string   `json:"parent_id,omitempty" jsonschema:"Library name or ID (not on played_status)"`
+	Type         string   `json:"type,omitempty" jsonschema:"Item type (Series invalid on playback_history; default Movie on most_played/unwatched_by_all)"`
+	Genres       string   `json:"genres,omitempty" jsonschema:"Comma/pipe genres for most_played or unwatched_by_all"`
+	Is4K         *bool    `json:"is_4k,omitempty" jsonschema:"Filter 4K on most_played or unwatched_by_all"`
+	IsHD         *bool    `json:"is_hd,omitempty" jsonschema:"Filter HD on most_played or unwatched_by_all"`
+	SortBy       string   `json:"sort_by,omitempty" jsonschema:"unwatched_by_all order: DateCreated, CommunityRating, CriticRating, PremiereDate, or SortName"`
+	MinDate      string   `json:"min_date,omitempty" jsonschema:"Start date (YYYY-MM-DD or RFC 3339, server TZ) for playback_history"`
+	MaxDate      string   `json:"max_date,omitempty" jsonschema:"End date (YYYY-MM-DD or RFC 3339, server TZ) for playback_history"`
+	Limit        int      `json:"limit,omitempty" jsonschema:"Max rows (1-500): 50 history/unwatched, 25 most_played"`
+	VerifiedOnly *bool    `json:"verified_only,omitempty" jsonschema:"playback_history: require activity-log stop event (default true)"`
 }

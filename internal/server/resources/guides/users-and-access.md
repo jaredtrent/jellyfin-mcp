@@ -14,25 +14,35 @@ The dashboard groups a user's settings into four tabs: Profile, Library Access, 
 
 ## Library Access
 
-Turn off access to all libraries and list the ones the account may see:
+Restrict an account to specific libraries by name or ID (which automatically turns off `enable_all_folders`):
 
 ~~~
-jellyfin_users action=update_policy user_id=<id>
-  enable_all_folders=false
-  enabled_folder_ids=["<library-id>", "<library-id>"]
+jellyfin_users action=update_policy user_id=<username-or-id>
+  enabled_folder_ids=["<library-name-or-id>", "<library-name-or-id>"]
 ~~~
 
-`jellyfin_libraries` lists the library IDs. An account without access to all libraries doesn't receive a library you add later, so grant it when you create the library. On the same tab, turning off access from all devices makes an administrator approve each new device the account signs in from.
+`jellyfin_libraries` lists your library names and IDs. An account without access to all libraries doesn't receive a library you add later, so grant it when you create the library. On the same tab in the dashboard, turning off access from all devices makes an administrator approve each new device the account signs in from.
 
 ## Parental Controls
 
-Set these on the account's Parental Control tab in Dashboard > Users. The tools don't set them.
+Set parental controls with `jellyfin_users action=update_policy` by merging fields into `policy` (or configure them on the account's Parental Control tab in Dashboard > Users):
 
-- **Maximum allowed parental rating**: Items rated above this limit, such as anything above PG-13, are hidden from the account.
-- **Block items with no or unrecognized rating information**: Hides items that have no rating, which otherwise pass the limit above.
-- **Block items with tags**: Hides any item that carries one of the listed tags. Add tags such as `violence` to items with `jellyfin_metadata`, then list them here.
-- **Allow items with tags**: Shows only items that carry one of the listed tags.
-- **Access Schedule**: Limits sign-in to the listed days and hours. Playback stops when the window closes.
+~~~
+jellyfin_users action=update_policy user_id=<username-or-id>
+  policy={
+    "MaxParentalRating": 5,
+    "BlockUnratedItems": ["Movie", "Series"],
+    "BlockedTags": ["horror"],
+    "AllowedTags": [],
+    "AccessSchedules": [{"DayOfWeek": "Everyday", "StartHour": 7, "EndHour": 20}]
+  }
+~~~
+
+- **MaxParentalRating**: Numeric rating threshold above which items stay hidden (`null` removes the limit). In US ratings, `1` corresponds to G and TV-Y, `2` to TV-Y7, `3` to TV-G, `5` to PG and TV-PG, `7` to PG-13, and `8` to TV-14.
+- **BlockUnratedItems**: Item types without a recognized rating that stay hidden instead of passing the rating limit, such as `["Movie", "Series"]`.
+- **BlockedTags**: Hides any item carrying one of the listed tags. Add tags such as `violence` to items with `jellyfin_metadata`, then list them here.
+- **AllowedTags**: Restricts visibility to items carrying at least one listed tag when non-empty.
+- **AccessSchedules**: Limits sign-in to the listed days (`"Everyday"`, `"Weekday"`, `"Weekend"`, or `"Monday"` through `"Sunday"`) and hours (`0`–`24`). Playback stops when the window closes.
 
 ## Failed Logins
 
