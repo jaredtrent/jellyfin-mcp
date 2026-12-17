@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/jaredtrent/jellyfin-mcp/internal/server/tools"
 )
 
 // instructionsMiddleware gives each initialize and server/discover result the
@@ -15,14 +17,18 @@ import (
 // state is the date the client connects rather than the date the server
 // started.
 func instructionsMiddleware(now func() time.Time) mcp.Middleware {
+	return modeInstructionsMiddleware(now, false, false, nil)
+}
+
+func modeInstructionsMiddleware(now func() time.Time, readOnly, destructiveDisabled bool, access map[string]tools.ToolAccess) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			result, err := next(ctx, method, req)
 			switch r := result.(type) {
 			case *mcp.InitializeResult:
-				r.Instructions = serverInstructions(now())
+				r.Instructions = serverInstructions(now(), readOnly, destructiveDisabled, access)
 			case *mcp.DiscoverResult:
-				r.Instructions = serverInstructions(now())
+				r.Instructions = serverInstructions(now(), readOnly, destructiveDisabled, access)
 			}
 			return result, err
 		}
@@ -68,17 +74,8 @@ func plainErrors() mcp.Middleware {
 // answer: long enough to read the warning and decide, but finite.
 var elicitationTimeout = 10 * time.Minute
 
-// boundElicitation is a sending middleware that gives up on an
-// elicitation/create request, the confirmation form asked of a client on a
-// protocol before statelessProtocolVersion, once limit has passed. When it gives up, the tool call
-// fails and nothing is performed.
-//
-// This works around an SDK limitation. The SDK's ServerSession.Close waits for
-// the requests the server sent to be answered, so a form left open by a client
-// that went away would keep its session, the session's subscriptions, and the
-// resource poller alive for the life of the process, and would block the
-// client's DELETE. The right fix is for the SDK to end a closing session's
-// outstanding requests.
+// boundElicitation bounds outgoing elicitation/create confirmation requests to
+// limit so an unanswered form cancels the call rather than pinning the session.
 func boundElicitation(limit time.Duration) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {

@@ -1,12 +1,17 @@
 package jellyfin
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -36,8 +41,29 @@ func ErrResultWithHint(hint string, format string, args ...any) *mcp.CallToolRes
 	}
 }
 
+// WriteErrResult formats a write failure, adding unknown-outcome recovery
+// guidance when err is a 502/504 gateway response or a lost or timed-out
+// connection where Jellyfin may have applied or may still apply the request.
+func WriteErrResult(failedPrefix string, err error, checkBeforeRetry string, normalSuffix ...string) *mcp.CallToolResult {
+	if OutcomeUnknown(err) {
+		msg := fmt.Sprintf("%s (%v): the outcome is unknown, and Jellyfin may have applied or may still apply the request.", failedPrefix, err)
+		if checkBeforeRetry != "" {
+			msg += " " + checkBeforeRetry
+		}
+		return ErrResult("%s", msg)
+	}
+	suffix := ""
+	if len(normalSuffix) > 0 {
+		suffix = normalSuffix[0]
+	}
+	return ErrResult("%s: %v%s", failedPrefix, err, suffix)
+}
+
 // ReportProgress sends a progress notification if the request includes a progress token.
 func ReportProgress(ctx context.Context, req *mcp.CallToolRequest, progress, total float64, message string) {
+	if req == nil || req.Params == nil || req.Session == nil {
+		return
+	}
 	token := req.Params.GetProgressToken()
 	if token != nil {
 		if err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
@@ -69,11 +95,20 @@ func NormalizeID(id string) string {
 }
 
 func FormatJSON(v any) string {
-	b, err := json.MarshalIndent(v, "", "  ")
+	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Sprintf("[json error: %v]", err)
 	}
 	return string(b)
+}
+
+// JSONInto marshals src to JSON and unmarshals the encoded bytes into dest.
+func JSONInto(src, dest any) error {
+	b, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dest)
 }
 
 func GetString(m map[string]any, key string) string {
@@ -87,18 +122,20 @@ func GetString(m map[string]any, key string) string {
 }
 
 func GetInt(m map[string]any, key string) int {
-	if v, ok := m[key]; ok && v != nil {
-		if f, ok := v.(float64); ok {
-			return int(f)
-		}
-	}
-	return 0
+	return GetNum[int](m, key)
 }
 
 func GetIntPtr(m map[string]any, key string) *int {
 	if v, ok := m[key]; ok && v != nil {
-		if f, ok := v.(float64); ok {
-			i := int(f)
+		switch n := v.(type) {
+		case int:
+			i := n
+			return &i
+		case int64:
+			i := int(n)
+			return &i
+		case float64:
+			i := int(n)
 			return &i
 		}
 	}
@@ -106,21 +143,11 @@ func GetIntPtr(m map[string]any, key string) *int {
 }
 
 func GetInt64(m map[string]any, key string) int64 {
-	if v, ok := m[key]; ok && v != nil {
-		if f, ok := v.(float64); ok {
-			return int64(f)
-		}
-	}
-	return 0
+	return GetNum[int64](m, key)
 }
 
 func GetFloat(m map[string]any, key string) float64 {
-	if v, ok := m[key]; ok && v != nil {
-		if f, ok := v.(float64); ok {
-			return f
-		}
-	}
-	return 0
+	return GetNum[float64](m, key)
 }
 
 func GetBool(m map[string]any, key string) bool {
@@ -234,61 +261,149 @@ func ClampInt(v, def, max int) int {
 	return n
 }
 
+// Ptr returns a pointer to v.
+func Ptr[T any](v T) *T {
+	return &v
+}
+
+// NonNilSlice returns an empty slice in place of nil so JSON fields serialize
+// as [] rather than null.
+func NonNilSlice[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 func BoolPtr(b bool) *bool {
-	return &b
+	return Ptr(b)
 }
 
 func FormatGB(bytes int64) string {
-	gb := float64(bytes) / float64(BytesPerGB)
+	gb := float64(bytes) / float64(BytesPerGiB)
 	if gb >= 100 {
 		return fmt.Sprintf("%.1f GB", gb)
 	}
 	return fmt.Sprintf("%.2f GB", gb)
 }
 
-// MaskToken reveals only the first/last 4 characters; returns the full string
-// if it's too short for masking to be meaningful.
-func MaskToken(token string) string {
-	if len(token) <= TokenMaskMinLen {
-		return token
+// FormatByteSize formats a byte count in dual SI decimal and IEC binary units
+// (TB/TiB, GB/GiB, MB/MiB, KB/KiB, or B).
+func FormatByteSize(bytes int64) string {
+	switch {
+	case bytes >= BytesPerDecimalTB:
+		return fmt.Sprintf("%.2f TB (%.2f TiB)", float64(bytes)/float64(BytesPerDecimalTB), float64(bytes)/float64(BytesPerTiB))
+	case bytes >= BytesPerDecimalGB:
+		return fmt.Sprintf("%.2f GB (%.2f GiB)", float64(bytes)/float64(BytesPerDecimalGB), float64(bytes)/float64(BytesPerGiB))
+	case bytes >= BytesPerDecimalMB:
+		return fmt.Sprintf("%.2f MB (%.2f MiB)", float64(bytes)/float64(BytesPerDecimalMB), float64(bytes)/float64(BytesPerMiB))
+	case bytes >= UnitsPerKilo:
+		return fmt.Sprintf("%.2f KB (%.2f KiB)", float64(bytes)/float64(UnitsPerKilo), float64(bytes)/float64(BytesPerKiB))
+	default:
+		return fmt.Sprintf("%d B", bytes)
 	}
-	return token[:TokenRevealChars] + "..." + token[len(token)-TokenRevealChars:]
+}
+
+func sanitizeURLOrigin(raw, trimmedSuffix, invalidFallback string, passThroughNonURL bool) string {
+	trimmed := strings.TrimSpace(raw)
+	schemeRelative := strings.HasPrefix(trimmed, "//")
+	if passThroughNonURL && !strings.Contains(trimmed, "://") && !schemeRelative {
+		return raw
+	}
+	parseTarget := trimmed
+	if schemeRelative {
+		parseTarget = "http:" + trimmed
+	}
+	u, err := url.Parse(parseTarget)
+	if err != nil || u.Host == "" || (!schemeRelative && u.Scheme == "") {
+		return invalidFallback
+	}
+	origin := "//" + u.Host
+	if !schemeRelative {
+		origin = u.Scheme + "://" + u.Host
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Path == "" || u.Path == "/") {
+		return origin
+	}
+	return origin + trimmedSuffix
+}
+
+// SanitizeURLCredentials reduces a URL to its scheme and host, removing any
+// user-info credentials, path, query string, or fragment. Non-URL values
+// (without "://" or a leading "//") are returned unchanged, and unparseable
+// URLs return a withheld placeholder.
+func SanitizeURLCredentials(raw string) string {
+	return sanitizeURLOrigin(raw, " (path, credentials, and query removed)", "(URL withheld: it could not be parsed for redaction)", true)
+}
+
+// LevenshteinDistance computes the rune-level Levenshtein edit distance between
+// strings a and b.
+func LevenshteinDistance(a, b string) int {
+	if a == b {
+		return 0
+	}
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	curr := make([]int, len(rb)+1)
+	for i, ca := range ra {
+		curr[0] = i + 1
+		for j, cb := range rb {
+			cost := 0
+			if ca != cb {
+				cost = 1
+			}
+			curr[j+1] = min(min(curr[j]+1, prev[j+1]+1), prev[j]+cost)
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
+// MaskToken reveals only the last 4 characters of a token, returning "..." when
+// the token is non-empty and too short to reveal trailing characters safely.
+func MaskToken(token string) string {
+	if token == "" {
+		return ""
+	}
+	if len(token) <= TokenMaskMinLen {
+		return "..."
+	}
+	return "..." + token[len(token)-TokenRevealChars:]
 }
 
 // confirmInput names the confirmation form in a tool result's input requests
 // and in the client's input responses.
 const confirmInput = "confirm"
 
-// DeclinedText is the result of a call whose confirmation the user declined
-// or dismissed. It names the user as the one who stopped the call and says
-// that nothing changed, so the assistant reports the outcome rather than a
-// vague cancellation.
+// DeclinedText is the tool result message returned when the user declines or
+// dismisses a confirmation prompt.
 const DeclinedText = "The user didn't confirm, so nothing changed."
 
-// ConfirmationGate decides whether an operation that needs the user's
-// agreement may proceed. It returns nil when the caller has confirmed, with
-// confirm=true or an accepted form answer, and otherwise the result to send
-// instead of performing the operation. A client that declared form elicitation
-// gets an input request, which the SDK turns into a direct elicitation for a
-// client on a protocol before 2026-07-28; any other client gets a text warning
-// asking it to call again with confirm=true. The input request goes only to
-// clients that declared elicitation, because the SDK fails the call when it
-// cannot elicit. An unanswered or failed form fails the call, and nothing is
-// performed.
+// ConfirmationGate prompts for user confirmation before an impactful write.
+// Clients with form elicitation receive an empty-schema form request; other
+// clients receive a CONFIRMATION REQUIRED preview tracked by ConfirmationLedger.
 func ConfirmationGate(ctx context.Context, req *mcp.CallToolRequest, confirm *bool, warning string) *mcp.CallToolResult {
-	if confirm != nil && *confirm {
-		return nil
-	}
-	if _, ok := req.Params.InputResponses[confirmInput]; ok {
-		if ConfirmedByUser(req) {
-			if state, ok := ctx.Value(confirmStateKey{}).(*confirmState); ok {
-				state.confirmed = true
+	if req != nil && req.Params != nil {
+		if _, ok := req.Params.InputResponses[confirmInput]; ok {
+			if ConfirmedByUser(req) {
+				if state, ok := ctx.Value(confirmStateKey{}).(*confirmState); ok {
+					state.confirmed = true
+				}
+				return nil
 			}
-			return nil
+			return TextResult(DeclinedText)
 		}
-		return TextResult(DeclinedText)
 	}
-	if supportsFormElicitation(req.ClientCapabilities()) {
+	if req != nil && supportsFormElicitation(req.ClientCapabilities()) {
 		return &mcp.CallToolResult{
 			InputRequests: mcp.InputRequestMap{
 				confirmInput: &mcp.ElicitParams{
@@ -305,8 +420,166 @@ func ConfirmationGate(ctx context.Context, req *mcp.CallToolRequest, confirm *bo
 			},
 		}
 	}
+	ledger := confirmationLedgerFrom(ctx)
+	if confirm != nil && *confirm {
+		if ledger == nil || ledger.consume(confirmKeyFor(req, warning), time.Now()) {
+			return nil
+		}
+		ledger.record(confirmKeyFor(req, warning), time.Now())
+		return TextResult("CONFIRMATION REQUIRED\n\n" + warning +
+			"\n\nPresent this preview to the user and stop—do NOT call this tool again in this turn. Only after the user replies in a new message and agrees, call this tool again with the same arguments and confirm=true.")
+	}
+	if ledger != nil {
+		ledger.record(confirmKeyFor(req, warning), time.Now())
+	}
 	return TextResult("CONFIRMATION REQUIRED\n\n" + warning +
 		"\n\nPresent this to the user. Only after they agree, call this tool again with the same arguments and confirm=true.")
+}
+
+type confirmLedgerKey struct{}
+
+type confirmEntryKey struct {
+	sessionID  string
+	toolName   string
+	argsDigest string
+	warning    string
+}
+
+const maxPendingConfirmations = 256
+
+// ConfirmationLedger tracks CONFIRMATION REQUIRED warnings issued to clients
+// without form elicitation so an assistant cannot skip the impact preview by
+// passing confirm=true on its first call or swap masked/omitted arguments on
+// the follow-up call.
+type ConfirmationLedger struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	entries map[confirmEntryKey]time.Time
+}
+
+// NewConfirmationLedger returns a ConfirmationLedger whose pending previews
+// expire after ttl.
+func NewConfirmationLedger(ttl time.Duration) *ConfirmationLedger {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	return &ConfirmationLedger{
+		ttl:     ttl,
+		entries: make(map[confirmEntryKey]time.Time),
+	}
+}
+
+// WithConfirmationLedger attaches l to ctx so ConfirmationGate enforces that a
+// matching warning was issued before accepting confirm=true.
+func WithConfirmationLedger(ctx context.Context, l *ConfirmationLedger) context.Context {
+	if l == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, confirmLedgerKey{}, l)
+}
+
+func confirmationLedgerFrom(ctx context.Context) *ConfirmationLedger {
+	l, _ := ctx.Value(confirmLedgerKey{}).(*ConfirmationLedger)
+	return l
+}
+
+func confirmKeyFor(req *mcp.CallToolRequest, warning string) confirmEntryKey {
+	var sid, name, digest string
+	if req != nil {
+		if req.Session != nil {
+			sid = req.Session.ID()
+		}
+		if req.Params != nil {
+			name = req.Params.Name
+			digest = canonicalArgsDigest(req.Params.Arguments)
+		}
+	}
+	return confirmEntryKey{sessionID: sid, toolName: name, argsDigest: digest, warning: warning}
+}
+
+// canonicalArgsDigest hashes req's JSON tool arguments after removing control
+// flags ("confirm" and "dry_run") so parameters omitted or masked in warning
+// text (such as passwords, API keys, or truncated ID lists) remain bound to
+// the previewed call.
+func canonicalArgsDigest(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		sum := sha256.Sum256(bytes.TrimSpace(raw))
+		return hex.EncodeToString(sum[:])
+	}
+	delete(m, "confirm")
+	delete(m, "dry_run")
+	if len(m) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (l *ConfirmationLedger) pruneLocked(now time.Time) {
+	for k, exp := range l.entries {
+		if !now.Before(exp) {
+			delete(l.entries, k)
+		}
+	}
+	for len(l.entries) >= maxPendingConfirmations {
+		var oldestKey confirmEntryKey
+		var oldestExp time.Time
+		first := true
+		for k, exp := range l.entries {
+			if first || exp.Before(oldestExp) {
+				oldestKey, oldestExp, first = k, exp, false
+			}
+		}
+		delete(l.entries, oldestKey)
+	}
+}
+
+func (l *ConfirmationLedger) record(k confirmEntryKey, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(now)
+	l.entries[k] = now.Add(l.ttl)
+}
+
+func (l *ConfirmationLedger) consume(k confirmEntryKey, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(now)
+	if exp, ok := l.entries[k]; ok && now.Before(exp) {
+		delete(l.entries, k)
+		return true
+	}
+	// Fall back to matching (toolName, argsDigest, warning) when a stateful
+	// bridge reconnects with a fresh session ID between the preview turn and
+	// the user's approval turn.
+	var matchKey confirmEntryKey
+	var matchExp time.Time
+	found := false
+	for cand, exp := range l.entries {
+		if !now.Before(exp) {
+			continue
+		}
+		if cand.toolName == k.toolName && cand.argsDigest == k.argsDigest && cand.warning == k.warning {
+			if !found || exp.Before(matchExp) {
+				matchKey, matchExp, found = cand, exp, true
+			}
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(l.entries, matchKey)
+	return true
 }
 
 // confirmStateKey holds a confirmState in the context of one tool call. The
@@ -333,6 +606,9 @@ func ConfirmedInCall(ctx context.Context) bool {
 // ConfirmedByUser reports whether req carries the user's acceptance of the
 // confirmation form.
 func ConfirmedByUser(req *mcp.CallToolRequest) bool {
+	if req == nil || req.Params == nil {
+		return false
+	}
 	resp, ok := req.Params.InputResponses[confirmInput]
 	if !ok {
 		return false
@@ -341,30 +617,88 @@ func ConfirmedByUser(req *mcp.CallToolRequest) bool {
 	return ok && answer.Action == "accept"
 }
 
+// confirmationNeeded reports whether ConfirmationGate will stop the call (with
+// a prompt or declined notice) instead of letting the action proceed.
+func confirmationNeeded(req *mcp.CallToolRequest, confirm *bool) bool {
+	if req != nil && req.Params != nil {
+		if _, ok := req.Params.InputResponses[confirmInput]; ok {
+			return !ConfirmedByUser(req)
+		}
+	}
+	if req != nil && supportsFormElicitation(req.ClientCapabilities()) {
+		return true
+	}
+	return confirm == nil || !*confirm
+}
+
+// ConfirmationNeededIn reports whether ConfirmationGate will stop the call
+// (with a prompt or declined notice), accounting for ctx's ConfirmationLedger.
+// When a ledger is active, warning text is always computed so ConfirmationGate
+// can verify the exact warning was previously issued before accepting confirm=true.
+func ConfirmationNeededIn(ctx context.Context, req *mcp.CallToolRequest, confirm *bool) bool {
+	if confirmationLedgerFrom(ctx) != nil {
+		if req != nil && req.Params != nil {
+			if _, ok := req.Params.InputResponses[confirmInput]; ok {
+				return !ConfirmedByUser(req)
+			}
+		}
+		return true
+	}
+	return confirmationNeeded(req, confirm)
+}
+
 // destructiveDisabledKey marks a context in which destructive actions are
-// refused.
+// refused. Its value names the call being made, for the refusal text.
 type destructiveDisabledKey struct{}
+
+// refusedCall names the tool call a refusal is about.
+type refusedCall struct{ tool, action string }
 
 // WithDestructiveDisabled returns a context in which DestructiveGate refuses
 // every action.
 func WithDestructiveDisabled(ctx context.Context) context.Context {
-	return context.WithValue(ctx, destructiveDisabledKey{}, true)
+	return WithDestructiveDisabledFor(ctx, "", "")
+}
+
+// WithDestructiveDisabledFor is WithDestructiveDisabled for a call to the
+// named tool and action, which the refusal text then names. Either may be
+// empty.
+func WithDestructiveDisabledFor(ctx context.Context, tool, action string) context.Context {
+	return context.WithValue(ctx, destructiveDisabledKey{}, refusedCall{tool: tool, action: action})
 }
 
 // DestructiveDisabled reports whether ctx refuses destructive actions.
 func DestructiveDisabled(ctx context.Context) bool {
-	v, _ := ctx.Value(destructiveDisabledKey{}).(bool)
-	return v
+	_, ok := ctx.Value(destructiveDisabledKey{}).(refusedCall)
+	return ok
 }
 
-// DestructiveGate is ConfirmationGate for an action that deletes or removes
-// data, takes the server or a user's access away, cancels a recording, or
-// replaces a whole configuration. When the server runs with --disable-destructive, which
-// WithDestructiveDisabled records in ctx, the action is refused before any
-// confirmation is asked.
+// DestructiveDisabledError returns the --disable-destructive policy refusal
+// when ctx forbids destructive actions, or nil when they are permitted.
+func DestructiveDisabledError(ctx context.Context) *mcp.CallToolResult {
+	call, ok := ctx.Value(destructiveDisabledKey{}).(refusedCall)
+	if !ok {
+		return nil
+	}
+	what := "this action"
+	switch {
+	case call.tool != "" && call.action != "":
+		what = fmt.Sprintf("%s action '%s'", call.tool, call.action)
+	case call.tool != "":
+		what = call.tool
+	}
+	return ErrResult("jellyfin-mcp refused %s and changed nothing. This MCP server (jellyfin-mcp), not Jellyfin, runs with --disable-destructive, which refuses destructive actions. Whoever runs jellyfin-mcp can start it without the flag. Retrying or adding confirm=true doesn't help.", what)
+}
+
+// DestructiveGate is ConfirmationGate for an action that deletes, removes, or
+// overwrites data, disables or removes plugins, takes the server or a user's
+// access away, authorizes Quick Connect, cancels a recording, or modifies
+// server, library, plugin, or user configuration. When the server runs with
+// --disable-destructive, which WithDestructiveDisabled records in ctx, the
+// action is refused before any confirmation is asked.
 func DestructiveGate(ctx context.Context, req *mcp.CallToolRequest, confirm *bool, warning string) *mcp.CallToolResult {
-	if DestructiveDisabled(ctx) {
-		return ErrResult("This action is disabled: the server runs with --disable-destructive, which refuses deletes, removals, restores, uninstalls, restarts, shutdowns, revocations, cancellations, version merges and splits, and password, policy, trigger, and whole-configuration changes.")
+	if res := DestructiveDisabledError(ctx); res != nil {
+		return res
 	}
 	return ConfirmationGate(ctx, req, confirm, warning)
 }
@@ -398,57 +732,253 @@ func FilterPrefix(items []string, prefix string) []string {
 	return out
 }
 
+func cloneNonNilStrings(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// MergeMetadataStringList starts from existing, removes case-insensitive
+// matches in remove, and appends non-empty, non-duplicate entries from add,
+// preserving existing order and casing.
+func MergeMetadataStringList(existing, add, remove []string) []string {
+	out := make([]string, 0, len(existing)+len(add))
+	for _, cur := range existing {
+		trimmed := strings.TrimSpace(cur)
+		if trimmed == "" {
+			continue
+		}
+		removed := false
+		for _, rem := range remove {
+			if strings.EqualFold(trimmed, strings.TrimSpace(rem)) {
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			out = append(out, cur)
+		}
+	}
+	for _, candidate := range add {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			continue
+		}
+		dup := false
+		for _, cur := range out {
+			if strings.EqualFold(strings.TrimSpace(cur), trimmed) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func extractNamedObjectStrings(raw any) []string {
+	slice := ToSlice(raw)
+	out := make([]string, 0, len(slice))
+	for _, elem := range slice {
+		if s, ok := elem.(string); ok {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+			continue
+		}
+		if m := ToMap(elem); m != nil {
+			if n := GetString(m, "Name"); strings.TrimSpace(n) != "" {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
 // ApplyMetadataFields applies user-provided metadata fields onto an existing
-// Jellyfin item map (fetched via GET). Only non-zero fields are applied.
+// Jellyfin item map (fetched via GET). Non-nil list slices (including empty []
+// slices to clear lists) and non-empty scalars are applied.
 // Genres and tags are written only as the Genres and Tags string arrays, which
 // are what the item update endpoint reads. GenreItems is a response-only
 // projection of Genres that the endpoint ignores, and TagItems is not a
 // BaseItemDto property.
-func ApplyMetadataFields(current map[string]any, args MetadataInput) {
+func ApplyMetadataFields(current map[string]any, args MetadataInput, extraOpt ...MetadataExtraFields) {
+	var extra MetadataExtraFields
+	if len(extraOpt) > 0 {
+		extra = extraOpt[0]
+	}
 	// Strip response-only playback/media properties (such as Trickplay nested maps)
 	// that cause Jellyfin's POST /Items/{id} deserializer to return HTTP 500 on Episodes/Movies.
 	for _, roKey := range []string{"Trickplay", "MediaStreams", "MediaSources", "Chapters"} {
 		delete(current, roKey)
 	}
-	if args.Name != "" {
-		current["Name"] = args.Name
+	if name := strings.TrimSpace(args.Name); name != "" {
+		current["Name"] = name
+	}
+	if ot := strings.TrimSpace(extra.OriginalTitle); ot != "" {
+		current["OriginalTitle"] = ot
 	}
 	if args.Overview != "" {
 		current["Overview"] = args.Overview
 	}
-	if len(args.Genres) > 0 {
-		current["Genres"] = args.Genres
+	if tl := strings.TrimSpace(extra.Tagline); tl != "" {
+		current["Taglines"] = []string{tl}
 	}
-	if len(args.Tags) > 0 {
-		current["Tags"] = args.Tags
+	if args.Genres != nil {
+		current["Genres"] = cloneNonNilStrings(args.Genres)
+	} else if len(extra.AddGenres) > 0 || len(extra.RemoveGenres) > 0 {
+		current["Genres"] = MergeMetadataStringList(ToStringSlice(current["Genres"]), extra.AddGenres, extra.RemoveGenres)
 	}
-	if len(args.Studios) > 0 {
+	if args.Tags != nil {
+		current["Tags"] = cloneNonNilStrings(args.Tags)
+	} else if len(extra.AddTags) > 0 || len(extra.RemoveTags) > 0 {
+		current["Tags"] = MergeMetadataStringList(ToStringSlice(current["Tags"]), extra.AddTags, extra.RemoveTags)
+	}
+	if args.Studios != nil {
 		studioObjs := make([]map[string]any, len(args.Studios))
 		for i, s := range args.Studios {
 			studioObjs[i] = map[string]any{"Name": s}
 		}
 		current["Studios"] = studioObjs
+	} else if len(extra.AddStudios) > 0 || len(extra.RemoveStudios) > 0 {
+		mergedStudios := MergeMetadataStringList(extractNamedObjectStrings(current["Studios"]), extra.AddStudios, extra.RemoveStudios)
+		studioObjs := make([]map[string]any, len(mergedStudios))
+		for i, s := range mergedStudios {
+			studioObjs[i] = map[string]any{"Name": s}
+		}
+		current["Studios"] = studioObjs
+	}
+	if extra.People != nil {
+		peopleObjs := make([]map[string]any, 0, len(extra.People))
+		for _, p := range extra.People {
+			nameVal := strings.TrimSpace(p.Name)
+			typVal := strings.TrimSpace(p.Type)
+			if typVal == "" {
+				typVal = "Actor"
+			}
+			entry := map[string]any{
+				"Name": nameVal,
+				"Type": typVal,
+			}
+			if roleVal := strings.TrimSpace(p.Role); roleVal != "" {
+				entry["Role"] = roleVal
+			}
+			peopleObjs = append(peopleObjs, entry)
+		}
+		current["People"] = peopleObjs
+	}
+	if extra.Artists != nil {
+		current["Artists"] = cloneNonNilStrings(extra.Artists)
+	}
+	if extra.AlbumArtists != nil {
+		aaObjs := make([]map[string]any, len(extra.AlbumArtists))
+		for i, s := range extra.AlbumArtists {
+			aaObjs[i] = map[string]any{"Name": s}
+		}
+		current["AlbumArtists"] = aaObjs
+		if len(extra.AlbumArtists) > 0 {
+			current["AlbumArtist"] = extra.AlbumArtists[0]
+		} else {
+			current["AlbumArtist"] = ""
+		}
 	}
 	if args.Year != nil {
 		current["ProductionYear"] = *args.Year
 	}
+	if pd := strings.TrimSpace(extra.PremiereDate); pd != "" {
+		current["PremiereDate"] = pd
+	}
+	if ed := strings.TrimSpace(extra.EndDate); ed != "" {
+		current["EndDate"] = ed
+	}
 	if args.CommunityRating != nil {
 		current["CommunityRating"] = *args.CommunityRating
+	}
+	if extra.CriticRating != nil {
+		current["CriticRating"] = *extra.CriticRating
 	}
 	if args.OfficialRating != "" {
 		current["OfficialRating"] = args.OfficialRating
 	}
+	if cr := strings.TrimSpace(extra.CustomRating); cr != "" {
+		current["CustomRating"] = cr
+	}
 	if args.SortName != "" {
 		current["ForcedSortName"] = args.SortName
 	}
-	if len(args.LockedFields) > 0 {
-		current["LockedFields"] = args.LockedFields
+	if do := strings.TrimSpace(args.DisplayOrder); do != "" {
+		current["DisplayOrder"] = do
+	}
+	if extra.IndexNumber != nil {
+		current["IndexNumber"] = *extra.IndexNumber
+	}
+	if extra.ParentIndexNumber != nil {
+		current["ParentIndexNumber"] = *extra.ParentIndexNumber
+	}
+	if extra.AirsBeforeSeasonNumber != nil {
+		current["AirsBeforeSeasonNumber"] = *extra.AirsBeforeSeasonNumber
+	}
+	if extra.AirsAfterSeasonNumber != nil {
+		current["AirsAfterSeasonNumber"] = *extra.AirsAfterSeasonNumber
+	}
+	if extra.AirsBeforeEpisodeNumber != nil {
+		current["AirsBeforeEpisodeNumber"] = *extra.AirsBeforeEpisodeNumber
+	}
+	if v3d := strings.TrimSpace(extra.Video3DFormat); v3d != "" {
+		current["Video3DFormat"] = v3d
+	}
+	if pml := strings.TrimSpace(extra.PreferredMetadataLanguage); pml != "" {
+		current["PreferredMetadataLanguage"] = pml
+	}
+	if pmc := strings.TrimSpace(extra.PreferredMetadataCountryCode); pmc != "" {
+		current["PreferredMetadataCountryCode"] = pmc
+	}
+	if args.LockData != nil {
+		current["LockData"] = *args.LockData
+	}
+	if args.LockedFields != nil {
+		current["LockedFields"] = cloneNonNilStrings(args.LockedFields)
+	}
+	if args.ProviderIDs != nil {
+		if len(args.ProviderIDs) == 0 {
+			current["ProviderIds"] = map[string]any{}
+		} else {
+			mergedPIDs := make(map[string]any)
+			if existing := ToMap(current["ProviderIds"]); existing != nil {
+				for k, v := range existing {
+					if s, ok := v.(string); ok && s != "" {
+						mergedPIDs[k] = s
+					}
+				}
+			}
+			for k, v := range args.ProviderIDs {
+				trimmedVal := strings.TrimSpace(v)
+				if trimmedVal == "" {
+					for ek := range mergedPIDs {
+						if strings.EqualFold(ek, k) {
+							delete(mergedPIDs, ek)
+						}
+					}
+					continue
+				}
+				// Replace any existing case-variant key cleanly.
+				for ek := range mergedPIDs {
+					if strings.EqualFold(ek, k) && ek != k {
+						delete(mergedPIDs, ek)
+					}
+				}
+				mergedPIDs[k] = trimmedVal
+			}
+			current["ProviderIds"] = mergedPIDs
+		}
 	}
 }
 
 // BuildProviderLinks converts provider IDs into clickable URLs.
-// itemType is the Jellyfin item type (Movie, Series, etc.) used to pick the
-// correct TMDb path segment.
+// itemType is the Jellyfin item type (such as Movie, Series, or Person) used to
+// pick the correct TMDb path segment.
 func BuildProviderLinks(providerIDs map[string]string, itemType string) map[string]string {
 	links := make(map[string]string)
 	if id, ok := providerIDs["Imdb"]; ok && id != "" {

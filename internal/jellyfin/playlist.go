@@ -4,18 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strconv"
 )
 
-// PlaylistEdit is the server-side work that turns a playlist's current entry
-// order into a target order.
-//
-// Jellyfin identifies a playlist entry by its item's ID, so the only removal
-// the API offers deletes every entry of an item. The only insertion available
-// on every supported version is an append: Jellyfin 10.11 has no insert
-// position, and the move route resolves the playlist through the caller's own
-// user, which an API key does not have. An edit is therefore a delete followed
-// by an append: every entry of each Remove item is deleted, then the Append
-// items are added to the end in order.
+// PlaylistEdit describes a whole-item delete-and-append playlist rebuild:
+// every entry of each Remove item is deleted, then Append items are added in order.
 type PlaylistEdit struct {
 	Remove []string // item IDs whose entries are all deleted
 	Append []string // item IDs appended after the delete, in order
@@ -35,16 +28,9 @@ func (e PlaylistEdit) AppendsDuplicates() bool {
 	return false
 }
 
-// PlanPlaylistEdit computes the edit that turns current into target, where
-// both are lists of item IDs in playlist order.
-//
-// Deleting every entry of some items leaves the other entries in their order,
-// so the edit keeps the longest start of target that deletion alone can leave
-// in place, deletes every other item, and appends the rest of target. A start
-// target[:s] can be kept when the entries its items have in current are
-// exactly target[:s], in the same order, and none of its items appears again
-// in target[s:]. Every appended item is then among the deleted ones, so it has
-// no entry left when the append runs.
+// PlanPlaylistEdit plans the whole-item delete-and-append edit that turns
+// current into target, keeping the longest prefix of target whose items do not
+// reappear later and rebuilding the remainder.
 func PlanPlaylistEdit(current, target []string) PlaylistEdit {
 	positions := make(map[string][]int, len(current))
 	for i, id := range current {
@@ -146,6 +132,20 @@ func MoveTarget(entries []string, item string, newIndex int) ([]string, error) {
 	if from < 0 {
 		return nil, fmt.Errorf("item %s is not in the playlist", item)
 	}
+	return MoveAtTarget(entries, from, newIndex)
+}
+
+// MoveAtTarget returns entries with the entry at index from moved to newIndex,
+// counted in the resulting order. An index past the end moves the entry to
+// the end.
+func MoveAtTarget(entries []string, from, newIndex int) ([]string, error) {
+	if newIndex < 0 {
+		return nil, fmt.Errorf("new_index must be 0 or greater")
+	}
+	if from < 0 || from >= len(entries) {
+		return nil, fmt.Errorf("entry index %d is out of range", from)
+	}
+	item := entries[from]
 	rest := make([]string, 0, len(entries))
 	rest = append(rest, entries[:from]...)
 	rest = append(rest, entries[from+1:]...)
@@ -176,6 +176,15 @@ type PlaylistEntry struct {
 	IsFolder bool
 }
 
+// PlaylistEntryWithID extends PlaylistEntry with the server's PlaylistItemId so
+// entry-ID operations (remove_items entry_ids and move_item entry_id) can target
+// a single copy even when PlaylistItemId differs from Id.
+type PlaylistEntryWithID struct {
+	PlaylistEntry
+	EntryID    string
+	RawEntryID string
+}
+
 // PlaylistEntryItemIDs returns the item ID of each entry, in playlist order.
 func PlaylistEntryItemIDs(entries []PlaylistEntry) []string {
 	ids := make([]string, len(entries))
@@ -189,16 +198,27 @@ func playlistItemsEndpoint(playlistID string) string {
 	return fmt.Sprintf("/Playlists/%s/Items", SanitizeID(playlistID))
 }
 
-// FetchPlaylistEntries returns every entry of a playlist in order, as userID
-// sees it. Jellyfin leaves out entries whose items userID cannot see. An edit
-// keeps those entries, because its deletes name only the items it read, but a
-// hidden entry inside the part an edit rebuilds ends up ahead of the entries
-// the edit adds back.
-//
-// Every edit deletes entries by item ID, which matches because Jellyfin
-// reports each entry's ID (PlaylistItemId) as its item's ID. A playlist whose
-// entries report another ID is refused rather than edited.
+// FetchPlaylistEntries returns every playlist entry visible to userID for a
+// whole-item rebuild, returning an error if any entry's PlaylistItemId differs
+// from its item ID (use FetchPlaylistEntriesWithIDs for entry-ID operations).
 func FetchPlaylistEntries(ctx context.Context, client Client, playlistID, userID string) ([]PlaylistEntry, error) {
+	withIDs, err := FetchPlaylistEntriesWithIDs(ctx, client, playlistID, userID)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]PlaylistEntry, len(withIDs))
+	for i, e := range withIDs {
+		if e.EntryID != e.ItemID {
+			return nil, fmt.Errorf("the server reported an entry ID for %q that differs from its item ID, so removing entries by item ID would not match them", e.Name)
+		}
+		entries[i] = e.PlaylistEntry
+	}
+	return entries, nil
+}
+
+// FetchPlaylistEntriesWithIDs returns every entry of a playlist in order along
+// with its PlaylistItemId, without requiring PlaylistItemId to equal Id.
+func FetchPlaylistEntriesWithIDs(ctx context.Context, client Client, playlistID, userID string) ([]PlaylistEntryWithID, error) {
 	params := url.Values{
 		"UserId":         {userID},
 		"EnableImages":   {"false"},
@@ -211,18 +231,20 @@ func FetchPlaylistEntries(ctx context.Context, client Client, playlistID, userID
 	if total > len(raw) {
 		return nil, fmt.Errorf("the playlist has %d entries, and an edit reads at most %d", total, MaxPlaylistEditEntries)
 	}
-	entries := make([]PlaylistEntry, 0, len(raw))
+	entries := make([]PlaylistEntryWithID, 0, len(raw))
 	for _, r := range raw {
 		m := ToMap(r)
-		entry := PlaylistEntry{
-			ItemID:   NormalizeID(GetString(m, "Id")),
-			Name:     GetString(m, "Name"),
-			IsFolder: GetBool(m, "IsFolder"),
-		}
-		if NormalizeID(GetString(m, "PlaylistItemId")) != entry.ItemID {
-			return nil, fmt.Errorf("the server reported an entry ID for %q that differs from its item ID, so removing entries by item ID would not match them", entry.Name)
-		}
-		entries = append(entries, entry)
+		rawItemID := GetString(m, "Id")
+		rawEntryID := GetString(m, "PlaylistItemId")
+		entries = append(entries, PlaylistEntryWithID{
+			PlaylistEntry: PlaylistEntry{
+				ItemID:   NormalizeID(rawItemID),
+				Name:     GetString(m, "Name"),
+				IsFolder: GetBool(m, "IsFolder"),
+			},
+			EntryID:    NormalizeID(rawEntryID),
+			RawEntryID: rawEntryID,
+		})
 	}
 	return entries, nil
 }
@@ -279,8 +301,12 @@ func CheckPlaylistEdit(ctx context.Context, client Client, userID string, entrie
 		return false, nil
 	}
 	if len(edit.Append) > 0 {
+		uLabel := userID
+		if name := GetString(user, "Name"); name != "" {
+			uLabel = "'" + name + "'"
+		}
 		return false, fmt.Errorf("the edit removes every entry before adding entries back, and user %s has a parental rating limit; Jellyfin %s hides such a user's playlist while all of its remaining entries are above that limit, which would refuse the entries being added back. "+
-			"Set JELLYFIN_USER_ID to a user without a rating limit who can edit the playlist, or make this change in a Jellyfin client", userID, version)
+			"Set JELLYFIN_USER_ID to a user without a rating limit who can edit the playlist, or make this change in a Jellyfin client", uLabel, version)
 	}
 	return true, nil
 }
@@ -315,10 +341,19 @@ func ApplyPlaylistEdit(ctx context.Context, client Client, playlistID, userID st
 // many of the items were in requests that succeeded. A failed request may
 // still have been applied by the server.
 func AppendPlaylistItems(ctx context.Context, client Client, playlistID, userID string, items []string) (int, error) {
+	return AppendPlaylistItemsAt(ctx, client, playlistID, userID, items, nil)
+}
+
+// AppendPlaylistItemsAt inserts items into a playlist at position (or appends
+// at the end when position is nil), in order, as userID.
+func AppendPlaylistItemsAt(ctx context.Context, client Client, playlistID, userID string, items []string, position *int) (int, error) {
 	endpoint := playlistItemsEndpoint(playlistID)
 	sent := 0
 	for _, ids := range chunkIDs(items) {
 		params := url.Values{"ids": {JoinIDs(ids)}, "UserId": {userID}}
+		if position != nil {
+			params.Set("position", strconv.Itoa(*position+sent))
+		}
 		if err := client.PostNoContent(ctx, endpoint, params, nil); err != nil {
 			return sent, err
 		}

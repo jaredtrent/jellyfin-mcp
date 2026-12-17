@@ -19,7 +19,7 @@ Nineteen workflows that walk the assistant through a multi-step task. Each promp
 | `duplicate-finder` | Find duplicate media items in a library and optionally remove inferior copies |
 | `watch-history` | View a user's watch history over a time period: what was played and when |
 | `codec-optimize` | Analyze media codecs and optimize transcoding settings to reduce server load |
-| `parental-controls` | Set up kid-safe access: create a restricted user account with library access controls, and point to the dashboard for rating limits |
+| `parental-controls` | Set up kid-safe access: create a restricted user account with library access, content rating limits, tag filters, and viewing schedules |
 | `server-setup` | Review and optimize server configuration: transcoding, networking, and general settings |
 | `library-health` | Comprehensive server health check: status, storage, tasks, plugins, logs, and backups |
 | `syncplay-help` | Set up or troubleshoot SyncPlay watch-together groups: client support, user access, media access, network, and server logs |

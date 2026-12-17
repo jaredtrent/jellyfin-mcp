@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/url"
 	"slices"
@@ -26,6 +27,11 @@ type activityLog struct {
 }
 
 func (l *activityLog) ServerVersion(context.Context) (ServerVersion, error) { return l.version, nil }
+func (l *activityLog) CachedUserName() string                               { return "" }
+func (l *activityLog) IsCallerToken(string) bool                            { return false }
+func (l *activityLog) PostRawJSON(context.Context, string, url.Values, io.Reader, int64, string, any) error {
+	return nil
+}
 
 func (l *activityLog) Get(_ context.Context, endpoint string, params url.Values, dest any) error {
 	if endpoint != "/System/ActivityLog/Entries" {
@@ -284,5 +290,48 @@ func TestPlayedItemIDs(t *testing.T) {
 	log := &activityLog{version: jellyfin10, err: errors.New("API error 500: failed")}
 	if _, err := PlayedItemIDs(t.Context(), log, "aaaa1111"); err == nil {
 		t.Error("an unreadable activity log gave no error")
+	}
+}
+
+func TestPlaybackActivityByItem_UsernamePushAndLatestEvent(t *testing.T) {
+	entries := []map[string]any{
+		{
+			"Id": 10, "Date": "2026-04-10T21:30:00.0000000Z",
+			"Name": "UserA has finished playing Signal Harbor on Living Room TV",
+			"Type": "VideoPlaybackStopped", "UserId": "AAAA-1111", "ItemId": "item-a",
+		},
+		{
+			"Id": 9, "Date": "2026-04-01T19:00:00.0000000Z",
+			"Name": "UserA has finished playing Signal Harbor on Old Tablet",
+			"Type": "VideoPlaybackStopped", "UserId": "aaaa1111", "ItemId": "ITEM-A",
+		},
+	}
+
+	log12 := &activityLog{version: jellyfin12, entries: entries}
+	events12, capped12, err := PlaybackActivityByItem(t.Context(), log12, "aaaa1111", "UserA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capped12 {
+		t.Error("expected uncapped result")
+	}
+	if got := log12.queries[0].Get("Username"); got != "UserA" {
+		t.Errorf("Jellyfin 12 Username query param = %q, want UserA", got)
+	}
+	ev, ok := events12["itema"]
+	if !ok || ev.PlayedAt != "2026-04-10T21:30:00.0000000Z" || ev.EntryName != "UserA has finished playing Signal Harbor on Living Room TV" {
+		t.Errorf("events12[itema] = %+v, want newest event", ev)
+	}
+
+	log10 := &activityLog{version: jellyfin10, entries: entries}
+	events10, _, err := PlaybackActivityByItem(t.Context(), log10, "aaaa1111", "UserA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log10.queries[0].Has("Username") {
+		t.Errorf("Jellyfin 10 must not receive Username param: %v", log10.queries[0])
+	}
+	if events10["itema"].PlayedAt != "2026-04-10T21:30:00.0000000Z" {
+		t.Errorf("events10[itema] = %+v", events10["itema"])
 	}
 }

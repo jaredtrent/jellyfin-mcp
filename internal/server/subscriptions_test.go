@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -38,6 +39,14 @@ func (c *pollClient) DoRequest(_ context.Context, _, endpoint string, _ url.Valu
 }
 
 func (c *pollClient) GetUserID(context.Context) (string, error) { return "user-1", nil }
+
+func (c *pollClient) CachedUserName() string { return "" }
+
+func (c *pollClient) IsCallerToken(string) bool { return false }
+
+func (c *pollClient) PostRawJSON(context.Context, string, url.Values, io.Reader, int64, string, any) error {
+	return nil
+}
 
 func (c *pollClient) ServerVersion(context.Context) (jf.ServerVersion, error) {
 	return jf.ServerVersion{Major: 12, Minor: 1}, nil
@@ -209,7 +218,7 @@ func TestUnansweredConfirmationFormGivesUp(t *testing.T) {
 	saved := elicitationTimeout
 	elicitationTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { elicitationTimeout = saved })
-	restart := &mcp.CallToolParams{Name: "jellyfin_system_control", Arguments: map[string]any{"action": "restart"}}
+	restart := &mcp.CallToolParams{Name: "jellyfin_server", Arguments: map[string]any{"action": "restart"}}
 
 	// connect returns a legacy client whose user never answers a form, and a
 	// channel that receives when the form is shown.
@@ -455,4 +464,42 @@ func TestRecentlyPlayedWatchIgnoresOtherUsers(t *testing.T) {
 		`{"Type":"AudioPlaybackStopped","UserId":"user-1","ItemId":"item-a"}],"TotalRecordCount":2}`)
 	played.poll(t.Context(), srv, tracker)
 	noUpdate(t, updates, "another user's playback")
+}
+
+// When startResourcePoller is already running (as in Run()), subscribing
+// synchronously seeds the group's baseline so a mutation before the first
+// ticker tick triggers ResourceUpdated instead of being swallowed as baseline.
+func TestStartResourcePoller_SeedsBaselineSynchronouslyOnSubscribe(t *testing.T) {
+	client := newPollClient()
+	client.set("/Sessions", `[{"Id":"s-initial"}]`)
+	tracker := &subscriptionTracker{}
+	srv := newServer(Config{}, client, tracker)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startResourcePoller(ctx, srv, client, tracker, 35*time.Millisecond, time.Hour)
+
+	updates := make(chan string, 8)
+	cs := connectClient(t, srv, "2025-11-25", &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			updates <- req.Params.URI
+		},
+	})
+	if err := cs.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "jellyfin://sessions"}); err != nil {
+		t.Fatal(err)
+	}
+	if client.count("/Sessions") != 1 {
+		t.Fatalf("expected synchronous baseline fetch during Subscribe, got %d /Sessions calls", client.count("/Sessions"))
+	}
+
+	// Mutate immediately after Subscribe returns — before the first ticker tick fires.
+	client.set("/Sessions", `[{"Id":"s-after-subscribe"}]`)
+	select {
+	case got := <-updates:
+		if got != "jellyfin://sessions" && got != "jellyfin://sessions/now-playing" {
+			t.Errorf("unexpected URI %s", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first tick after Subscribe swallowed post-subscribe mutation instead of notifying")
+	}
 }

@@ -1,6 +1,7 @@
 package jellyfin
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -30,13 +31,21 @@ func LocalDateTime(s string) string {
 	return t.In(time.Local).Format(time.RFC3339)
 }
 
+// LocalDateTimePtr formats a valid Jellyfin instant in the server's time zone,
+// returning nil when s is empty, unparseable, or Jellyfin's 0001-01-01 sentinel.
+func LocalDateTimePtr(s string) *string {
+	t, ok := parseInstant(strings.TrimSpace(s))
+	if !ok {
+		return nil
+	}
+	formatted := t.In(time.Local).Format(time.RFC3339)
+	return &formatted
+}
+
 // LocalDate formats a Jellyfin instant as its calendar date in the server's
-// time zone, the zone date inputs such as min_date_created are read in. A
-// value that does not parse is cut to its date.
-//
-// Calendar dates that Jellyfin stores as midnight UTC, such as PremiereDate
-// and EndDate, are not instants and must not go through LocalDate: west of UTC
-// they would move to the previous day.
+// time zone, truncating unparseable values to DateOnlyLen. Midnight-UTC
+// calendar fields such as PremiereDate and EndDate are not instants and must
+// not pass through LocalDate.
 func LocalDate(s string) string {
 	t, ok := parseInstant(s)
 	if !ok {
@@ -73,15 +82,9 @@ func parseInstant(s string) (time.Time, bool) {
 	return t, true
 }
 
-// LocalizeInstants rewrites, anywhere in a decoded Jellyfin response, the
-// values of the named keys from UTC instants to the server's time zone, as
-// LocalDateTime does, and returns v. A key ending in Utc, such as a task
-// result's StartTimeUtc, is renamed without the suffix, because its value is
-// no longer UTC.
-//
-// Only the named keys change. Calendar dates that Jellyfin stores as midnight
-// UTC, such as an item's PremiereDate, sit beside instants in the same
-// objects and must keep their day, so a caller names the instants it returns.
+// LocalizeInstants converts the named instant keys anywhere in v to the
+// server's time zone with LocalDateTime, stripping any trailing "Utc" key
+// suffix and leaving unnamed date fields untouched.
 func LocalizeInstants(v any, keys ...string) any {
 	named := make(map[string]bool, len(keys))
 	for _, k := range keys {
@@ -117,4 +120,35 @@ func localizeInstants(v any, named map[string]bool) {
 			localizeInstants(e, named)
 		}
 	}
+}
+
+// FormatTrackTicks formats non-negative 100-ns ticks as m:ss, or h:mm:ss from
+// one hour up, rounded to the nearest second.
+func FormatTrackTicks(ticks int64) string {
+	if ticks <= 0 {
+		return "0:00"
+	}
+	sec := (ticks + TicksPerSecond/2) / TicksPerSecond
+	if sec >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
+	}
+	return fmt.Sprintf("%d:%02d", sec/60, sec%60)
+}
+
+// FormatClockTicks formats non-negative 100-ns ticks as h:mm:ss.
+func FormatClockTicks(ticks int64) string {
+	if ticks <= 0 {
+		return "0:00:00"
+	}
+	sec := ticks / TicksPerSecond
+	return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
+}
+
+// FormatClockTicksPadded formats non-negative 100-ns ticks as zero-padded hh:mm:ss.
+func FormatClockTicksPadded(ticks int64) string {
+	if ticks <= 0 {
+		return "00:00:00"
+	}
+	sec := ticks / TicksPerSecond
+	return fmt.Sprintf("%02d:%02d:%02d", sec/3600, (sec%3600)/60, sec%60)
 }
