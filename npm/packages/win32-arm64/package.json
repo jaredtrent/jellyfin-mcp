@@ -1,0 +1,25 @@
+{
+  "name": "@jaredtrent/jellyfin-mcp-win32-arm64",
+  "version": "2026.1217.1",
+  "description": "Windows ARM64 (win32/arm64) binary for @jaredtrent/jellyfin-mcp",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git",
+    "directory": "npm/packages/win32-arm64"
+  }
+}

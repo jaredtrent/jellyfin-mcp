@@ -1,0 +1,25 @@
+{
+  "name": "@jaredtrent/jellyfin-mcp-linux-arm64",
+  "version": "2026.1217.1",
+  "description": "Linux ARM64 (linux/arm64) binary for @jaredtrent/jellyfin-mcp",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git",
+    "directory": "npm/packages/linux-arm64"
+  }
+}

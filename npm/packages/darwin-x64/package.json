@@ -1,0 +1,25 @@
+{
+  "name": "@jaredtrent/jellyfin-mcp-darwin-x64",
+  "version": "2026.1217.1",
+  "description": "macOS Intel (darwin/x64) binary for @jaredtrent/jellyfin-mcp",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git",
+    "directory": "npm/packages/darwin-x64"
+  }
+}

@@ -26,6 +26,7 @@ CHANGELOG.md
 CONTRIBUTING.md
 RELEASING.md
 docker-compose.yml
+server.json
 
 # Secrets / local env
 **/.env

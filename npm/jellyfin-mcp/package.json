@@ -1,19 +1,25 @@
 {
   "name": "@jaredtrent/jellyfin-mcp",
   "version": "2026.1217.1",
+  "mcpName": "io.github.jaredtrent/jellyfin-mcp",
   "description": "MCP server for Jellyfin media server",
   "bin": {
-    "jellyfin-mcp": "bin/jellyfin-mcp"
+    "jellyfin-mcp": "bin/jellyfin-mcp.js"
   },
   "files": [
-    "bin"
+    "bin/jellyfin-mcp.js"
   ],
-  "os": [
-    "linux"
-  ],
-  "cpu": [
-    "x64"
-  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "optionalDependencies": {
+    "@jaredtrent/jellyfin-mcp-darwin-arm64": "2026.1217.1",
+    "@jaredtrent/jellyfin-mcp-darwin-x64": "2026.1217.1",
+    "@jaredtrent/jellyfin-mcp-linux-arm64": "2026.1217.1",
+    "@jaredtrent/jellyfin-mcp-linux-x64": "2026.1217.1",
+    "@jaredtrent/jellyfin-mcp-win32-arm64": "2026.1217.1",
+    "@jaredtrent/jellyfin-mcp-win32-x64": "2026.1217.1"
+  },
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public"
@@ -21,6 +27,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git"
+    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git",
+    "directory": "npm/jellyfin-mcp"
   }
 }

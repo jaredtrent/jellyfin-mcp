@@ -29,10 +29,11 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 COPY --from=build /out/jellyfin-mcp /usr/local/bin/jellyfin-mcp
 
-# OCI metadata (CI augments these via docker/metadata-action labels).
+# OCI and MCP Registry metadata (CI adds more org.opencontainers.image.* labels).
 ARG VERSION=docker
 ARG REVISION=unknown
-LABEL org.opencontainers.image.title="jellyfin-mcp" \
+LABEL io.modelcontextprotocol.server.name="io.github.jaredtrent/jellyfin-mcp" \
+      org.opencontainers.image.title="jellyfin-mcp" \
       org.opencontainers.image.description="Model Context Protocol server for Jellyfin media servers" \
       org.opencontainers.image.source="https://github.com/jaredtrent/jellyfin-mcp" \
       org.opencontainers.image.licenses="MIT" \
@@ -41,29 +42,27 @@ LABEL org.opencontainers.image.title="jellyfin-mcp" \
 
 USER jellyfin
 
-# Streamable HTTP transport listens here (see CMD).
+# Streamable HTTP transport port when started with `--http --addr 0.0.0.0:8080`.
 EXPOSE 8080
 
-# Liveness probe: /health needs no auth and only reports that the HTTP listener is
-# up (it does not check Jellyfin connectivity). Valid only in HTTP mode; for stdio
-# runs, start the container with `--no-healthcheck`.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1
-
-# Defaults to Streamable HTTP on all interfaces. Flags use double dashes. A bearer
-# token is REQUIRED for non-localhost binds, so append `--http-token <secret>`:
+# Defaults to stdio transport (matching the standalone binary, npx, and MCP OCI
+# registry conventions):
+#
+#   docker run -i --rm \
+#     -e JELLYFIN_URL=http://host.docker.internal:8096 \
+#     -e JELLYFIN_API_KEY=your_api_key \
+#     ghcr.io/jaredtrent/jellyfin-mcp
+#
+# For Streamable HTTP transport instead, pass `--http --addr 0.0.0.0:8080` and a
+# bearer token (REQUIRED for non-localhost binds; /health is unauthenticated for
+# liveness checks, as configured in docker-compose.yml):
 #
 #   docker run -p 8080:8080 \
 #     -e JELLYFIN_URL=https://jellyfin_host:8920 \
 #     -e JELLYFIN_API_KEY=your_api_key \
-#     ghcr.io/jaredtrent/jellyfin-mcp --http --addr 0.0.0.0:8080 --http-token secret
-#
-# For stdio transport instead, override the entrypoint and disable the healthcheck:
-#
-#   docker run -i --rm --no-healthcheck -e JELLYFIN_API_KEY=... \
-#     --entrypoint /usr/local/bin/jellyfin-mcp ghcr.io/jaredtrent/jellyfin-mcp
+#     -e HTTP_TOKEN=secret \
+#     ghcr.io/jaredtrent/jellyfin-mcp --http --addr 0.0.0.0:8080
 #
 # Jellyfin config comes from env vars: JELLYFIN_URL, JELLYFIN_API_KEY (required),
-# JELLYFIN_USER_ID (optional).
+# JELLYFIN_USER_ID (optional), TZ (optional).
 ENTRYPOINT ["/usr/local/bin/jellyfin-mcp"]
-CMD ["--http", "--addr", "0.0.0.0:8080"]
