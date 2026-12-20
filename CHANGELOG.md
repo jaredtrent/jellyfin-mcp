@@ -1,5 +1,19 @@
 # Changelog
 
+## v2026.1219.1
+
+MCP Registry and GitHub MCP Registry support, cross-platform `npx` installs on macOS, Linux, and Windows, and a `stdio` default for the Docker image (#46).
+
+### Breaking changes
+
+- **Docker image defaults to `stdio`**: `ghcr.io/jaredtrent/jellyfin-mcp` now runs `stdio` by default—matching the standalone binary, `npx`, and standard MCP container images—and removes the image's HTTP `HEALTHCHECK` and default `--http` command. `docker-compose.yml` and documented HTTP `docker run` commands already pass `--http --addr 0.0.0.0:8080` explicitly and continue working without changes; if you started the container in HTTP mode without passing `--http`, append `--http --addr 0.0.0.0:8080`.
+
+### Added
+
+- **MCP Registry and GitHub MCP Registry**: Publishes `io.github.jaredtrent/jellyfin-mcp` ("Jellyfin Unofficial MCP") to `registry.modelcontextprotocol.io` and `github.com/mcp`, enabling one-click setup in VS Code and other registry-aware MCP clients through `npx` or Docker (#46).
+- **Cross-platform npm package**: `@jaredtrent/jellyfin-mcp` now installs a compiled binary for macOS, Linux, and Windows on both x64 and ARM64 (previously Linux x64 only), published with npm provenance attestations (#46).
+- **Windows ARM64 release archive**: GitHub Releases now include `jellyfin-mcp_windows_arm64.zip` alongside `jellyfin-mcp_windows_x64.zip`.
+
 ## v2026.1217.1
 
 This release widely improves jellyfin-mcp performance, reliability, and safety by optimizing context usage, returning structured results, and more clearly defining permissions and prompts. As a result, using it with a local LLM (including smaller models) gives better results and acts more consistently overall.

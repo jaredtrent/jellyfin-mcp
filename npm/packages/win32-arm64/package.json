@@ -1,6 +1,6 @@
 {
   "name": "@jaredtrent/jellyfin-mcp-win32-arm64",
-  "version": "2026.1217.1",
+  "version": "2026.1219.1",
   "description": "Windows ARM64 (win32/arm64) binary for @jaredtrent/jellyfin-mcp",
   "os": [
     "win32"

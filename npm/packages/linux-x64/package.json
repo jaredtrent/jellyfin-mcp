@@ -1,6 +1,6 @@
 {
   "name": "@jaredtrent/jellyfin-mcp-linux-x64",
-  "version": "2026.1217.1",
+  "version": "2026.1219.1",
   "description": "Linux x64 (linux/x64) binary for @jaredtrent/jellyfin-mcp",
   "os": [
     "linux"
