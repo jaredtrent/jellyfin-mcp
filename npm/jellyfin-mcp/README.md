@@ -6,6 +6,8 @@ It's an MCP server with 25 tools, 13 live resources, and 19 guided workflows.
 
 This package installs a compiled Go binary for your platform (macOS, Linux, or Windows on x64 and ARM64) and runs it directly. You can also install the standalone binary from the [GitHub repository](https://github.com/jaredtrent/jellyfin-mcp#2-install-jellyfin-mcp).
 
+jellyfin-mcp is a fan project. It isn't associated with the Jellyfin project or its team.
+
 ## Quick Start
 
 Add the server to your MCP client configuration:

@@ -16,9 +16,11 @@ dist/
 go.work
 go.work.sum
 
-# npm packages — compiled platform binaries (built by `make npm-build`) & registry auth
+# npm packages — compiled platform binaries & copied LICENSE (built by `make npm-build`) & registry auth
 npm/jellyfin-mcp/bin/jellyfin-mcp
+npm/jellyfin-mcp/LICENSE
 npm/packages/*/bin/
+npm/packages/*/LICENSE
 .npmrc
 !.npmrc.template
 node_modules/

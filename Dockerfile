@@ -28,6 +28,7 @@ RUN apk add --no-cache ca-certificates tzdata \
  && adduser -S -G jellyfin jellyfin
 
 COPY --from=build /out/jellyfin-mcp /usr/local/bin/jellyfin-mcp
+COPY --from=build /src/LICENSE /usr/share/licenses/jellyfin-mcp/LICENSE
 
 # OCI and MCP Registry metadata (CI adds more org.opencontainers.image.* labels).
 ARG VERSION=docker

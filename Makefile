@@ -26,13 +26,15 @@ NPM_TARGETS := darwin/arm64/darwin-arm64/jellyfin-mcp \
 ## build: Alias for npm-build (cross-platform binaries for npm packages)
 build: npm-build
 
-## npm-build: Compile Go binaries for all cross-platform npm subpackages
-npm-build: $(GO_SRC)
+## npm-build: Compile Go binaries and stage LICENSE for all cross-platform npm packages
+npm-build: $(GO_SRC) LICENSE
+	cp LICENSE $(NPM_DIR)/jellyfin-mcp/LICENSE
 	@for t in $(NPM_TARGETS); do \
 		os=$${t%%/*}; rest=$${t#*/}; arch=$${rest%%/*}; rest2=$${rest#*/}; pkg=$${rest2%%/*}; bin=$${rest2#*/}; \
 		out="$(NPM_DIR)/packages/$$pkg/bin/$$bin"; \
 		echo "Building npm package binary $$pkg ($$os/$$arch)"; \
 		mkdir -p "$$(dirname "$$out")"; \
+		cp LICENSE "$(NPM_DIR)/packages/$$pkg/LICENSE"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $(GO_BUILD_FLAGS) -o "$$out" . || exit 1; \
 		if [ "$$os" != "windows" ]; then chmod 0755 "$$out"; fi; \
 	done
@@ -45,17 +47,19 @@ build-local:
 ## dist: Build the release archives for every platform into dist/, with checksums.txt
 dist:
 	rm -rf dist && mkdir -p dist
+	cp LICENSE dist/LICENSE
 	@for t in $(DIST_TARGETS); do \
 		os=$${t%%/*}; rest=$${t#*/}; arch=$${rest%%/*}; name=$${rest#*/}; \
 		echo "Building $(BINARY)_$$name"; \
 		if [ "$$os" = windows ]; then \
 			CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $(GO_BUILD_FLAGS) -o dist/$(BINARY).exe . && \
-			(cd dist && zip -q -X $(BINARY)_$$name.zip $(BINARY).exe && rm $(BINARY).exe) || exit 1; \
+			(cd dist && zip -q -X $(BINARY)_$$name.zip $(BINARY).exe LICENSE && rm $(BINARY).exe) || exit 1; \
 		else \
 			CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $(GO_BUILD_FLAGS) -o dist/$(BINARY) . && \
-			COPYFILE_DISABLE=1 tar --no-xattrs -czf dist/$(BINARY)_$$name.tar.gz -C dist $(BINARY) && rm dist/$(BINARY) || exit 1; \
+			COPYFILE_DISABLE=1 tar --no-xattrs -czf dist/$(BINARY)_$$name.tar.gz -C dist $(BINARY) LICENSE && rm dist/$(BINARY) || exit 1; \
 		fi; \
 	done
+	rm -f dist/LICENSE
 	cd dist && shasum -a 256 $(BINARY)_* > checksums.txt
 	@echo "Built version $(VERSION):" && cat dist/checksums.txt
 
@@ -129,10 +133,12 @@ mcp-validate:
 
 ## npm-publish: Publish platform binary packages first, then root @jaredtrent/jellyfin-mcp
 npm-publish:
+	@test -f "$(NPM_DIR)/jellyfin-mcp/LICENSE" || \
+		(echo "Error: missing $(NPM_DIR)/jellyfin-mcp/LICENSE (run 'make npm-build' first)" >&2; exit 1)
 	@for t in $(NPM_TARGETS); do \
 		rest=$${t#*/}; rest2=$${rest#*/}; pkg=$${rest2%%/*}; bin=$${rest2#*/}; \
-		if [ ! -f "$(NPM_DIR)/packages/$$pkg/bin/$$bin" ]; then \
-			echo "Error: missing $(NPM_DIR)/packages/$$pkg/bin/$$bin (run 'make npm-build' first)" >&2; \
+		if [ ! -f "$(NPM_DIR)/packages/$$pkg/bin/$$bin" ] || [ ! -f "$(NPM_DIR)/packages/$$pkg/LICENSE" ]; then \
+			echo "Error: missing binary or LICENSE in $(NPM_DIR)/packages/$$pkg (run 'make npm-build' first)" >&2; \
 			exit 1; \
 		fi; \
 	done
@@ -166,9 +172,11 @@ npm-publish:
 	done
 	@echo "All npm packages published for v$(VERSION)."
 
-## clean: Remove built binaries and release archives
+## clean: Remove built binaries, staged LICENSE copies, and release archives
 clean:
-	rm -rf $(NPM_DIR)/packages/*/bin $(NPM_DIR)/jellyfin-mcp/bin/jellyfin-mcp build/$(BINARY) dist
+	rm -rf $(NPM_DIR)/packages/*/bin $(NPM_DIR)/packages/*/LICENSE \
+		$(NPM_DIR)/jellyfin-mcp/bin/jellyfin-mcp $(NPM_DIR)/jellyfin-mcp/LICENSE \
+		build/$(BINARY) dist
 
 ## version-bump: Bump to today's date (CalVer YYYY.MMDD.#), incrementing build # if same day
 version-bump:

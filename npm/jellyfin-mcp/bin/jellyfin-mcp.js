@@ -29,10 +29,13 @@ function resolveBinary() {
     try {
       return require.resolve(`${target.pkg}/bin/${target.bin}`);
     } catch (_) {
-      // Fallback for local repository testing (`make npm-build` prior to publishing).
-      const localPath = path.resolve(__dirname, "..", "..", "packages", candidate, "bin", target.bin);
-      if (fs.existsSync(localPath)) {
-        return localPath;
+      // Fallback for local repository testing (`make npm-build` inside a git checkout).
+      const repoRootMarker = path.resolve(__dirname, "..", "..", "VERSION");
+      if (fs.existsSync(repoRootMarker)) {
+        const localPath = path.resolve(__dirname, "..", "..", "packages", candidate, "bin", target.bin);
+        if (fs.existsSync(localPath)) {
+          return localPath;
+        }
       }
     }
   }
