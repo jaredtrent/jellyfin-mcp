@@ -9,7 +9,7 @@ jellyfin-mcp connects an AI assistant to your [Jellyfin](https://jellyfin.org) s
 
 Ask for anything you'd otherwise click through Jellyfin to find or do. For example, the assistant can recommend a film you haven't seen for tonight, start the next episode on the living room TV, fix a poster that matched the wrong movie, find subtitles for a new download, or read the logs to work out why a stream keeps buffering. Anything that changes your server, such as a delete or a restart, waits for your confirmation.
 
-It works with Claude Desktop, Claude Code, Open WebUI, and other MCP clients, through 25 tools, 13 live resources, and 19 guided workflows.
+It works with Claude Desktop, Claude Code, VS Code, Open WebUI, and other MCP clients, through 25 tools, 13 live resources, and 19 guided workflows.
 
 jellyfin-mcp is a fan project. It isn't associated with the Jellyfin project or its team.
 
@@ -83,25 +83,25 @@ curl -fsSL "https://github.com/jaredtrent/jellyfin-mcp/releases/latest/download/
 jellyfin-mcp --help
 ```
 
-**Windows**: Download `jellyfin-mcp_windows_x64.zip` from [Releases](https://github.com/jaredtrent/jellyfin-mcp/releases/latest), extract `jellyfin-mcp.exe`, and move it to a folder you keep, such as `C:\Tools\jellyfin-mcp`. Note the full path; Claude needs it in the next step.
+**Windows**: Download `jellyfin-mcp_windows_x64.zip` (or `jellyfin-mcp_windows_arm64.zip` on ARM) from [Releases](https://github.com/jaredtrent/jellyfin-mcp/releases/latest), extract `jellyfin-mcp.exe`, and move it to a folder you keep, such as `C:\Tools\jellyfin-mcp`. Note the full path; Claude needs it in the next step.
 
 <details>
 <summary>Other ways to run jellyfin-mcp</summary>
 
 | Method | Command | Requirements |
 |--------|---------|--------------|
+| npx | `npx -y @jaredtrent/jellyfin-mcp` | [Node.js 16+](https://nodejs.org/) |
+| Docker | `docker pull ghcr.io/jaredtrent/jellyfin-mcp` | [Docker](https://docs.docker.com/get-docker/) |
 | Go install | `go install github.com/jaredtrent/jellyfin-mcp@latest` | [Go 1.26+](https://go.dev/dl/) |
 | Go run | `go run github.com/jaredtrent/jellyfin-mcp@latest` | [Go 1.26+](https://go.dev/dl/) |
-| npx | `npx -y @jaredtrent/jellyfin-mcp` | npm, on linux/x64 only |
-| Docker | `docker pull ghcr.io/jaredtrent/jellyfin-mcp` | [Docker](https://docs.docker.com/get-docker/) |
+
+**npx** installs a compiled binary for your platform (macOS, Linux, or Windows on x64 and ARM64) and runs it directly.
+
+**Docker** publishes a multi-arch image for `linux/amd64` and `linux/arm64` to GHCR. It runs the stdio transport by default; pass `--http` for Streamable HTTP. See the [Docker](#docker) section below.
 
 **Go install** places the binary in `$GOPATH/bin`, usually `~/go/bin`, and builds the newest commit on the main branch. Use the full path, such as `/Users/you/go/bin/jellyfin-mcp`, in the client configurations below.
 
 **Go run** needs no install step. Each launch resolves the latest version again and rebuilds, and that startup delay can make an MCP client time out. The client also needs `go` on its PATH. Install the binary for regular use.
-
-**npx** bundles a compiled linux/x64 binary for MetaMCP and other Docker-based MCP gateways. On any other platform, use one of the methods above.
-
-**Docker** publishes a multi-arch image for `linux/amd64` and `linux/arm64` to GHCR. It runs the Streamable HTTP transport by default. See the [Docker](#docker) section below.
 
 </details>
 
@@ -146,6 +146,28 @@ claude mcp add -s user jellyfin-mcp \
 ```
 
 `-s user` adds the server to every project; without it, Claude Code adds it to the current project only. The server name comes before `-e`, which takes several values. `claude mcp list` then shows jellyfin-mcp as connected. If you installed with Go, use the full path, such as `~/go/bin/jellyfin-mcp`, in place of the last `jellyfin-mcp`.
+
+#### VS Code
+
+Install from the [GitHub MCP Registry](https://github.com/mcp/jaredtrent/jellyfin-mcp), or search `@mcp jellyfin-mcp` in the Extensions view in VS Code. VS Code prompts for your Jellyfin URL and API key when the server starts.
+
+To add the server to `.vscode/mcp.json` by hand instead:
+
+```json
+{
+  "servers": {
+    "jellyfin-mcp": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@jaredtrent/jellyfin-mcp"],
+      "env": {
+        "JELLYFIN_URL": "http://YOUR_SERVER:8096",
+        "JELLYFIN_API_KEY": "your_api_key"
+      }
+    }
+  }
+}
+```
 
 #### OpenCode
 
@@ -256,28 +278,30 @@ The endpoint serves clients on every supported MCP protocol version. A client on
 
 ## Docker
 
-The GitHub Container Registry holds a multi-arch image for `linux/amd64` and `linux/arm64` at `ghcr.io/jaredtrent/jellyfin-mcp`. It runs the Streamable HTTP transport by default, serving the MCP endpoint at `/mcp` and a health check at `/health`.
+The GitHub Container Registry holds a multi-arch image for `linux/amd64` and `linux/arm64` at `ghcr.io/jaredtrent/jellyfin-mcp`. It runs the stdio transport by default, so an MCP client can start it as a subprocess:
+
+```sh
+docker run -i --rm \
+  -e JELLYFIN_URL=http://YOUR_SERVER:8096 \
+  -e JELLYFIN_API_KEY=your_api_key \
+  ghcr.io/jaredtrent/jellyfin-mcp
+```
+
+If Jellyfin runs on the same machine, use `http://host.docker.internal:8096` on macOS and Windows, or the host's LAN address on Linux; `localhost` inside a container reaches only the container itself.
+
+**Streamable HTTP in Docker**: Pass `--http --addr 0.0.0.0:8080` and a bearer token to serve the MCP endpoint at `/mcp` and a health check at `/health`:
 
 ```sh
 docker run -d --name jellyfin-mcp -p 8080:8080 \
   -e JELLYFIN_URL=http://YOUR_SERVER:8096 \
   -e JELLYFIN_API_KEY=your_api_key \
-  ghcr.io/jaredtrent/jellyfin-mcp --http --addr 0.0.0.0:8080 --http-token your_secret_token
+  -e HTTP_TOKEN=your_secret_token \
+  ghcr.io/jaredtrent/jellyfin-mcp --http --addr 0.0.0.0:8080
 ```
 
-A bearer token is required when the server binds an address other than localhost, so always pass `--http-token`. Point the MCP client at `http://<host>:8080/mcp` and send `Authorization: Bearer your_secret_token`.
+A bearer token is required when the server binds an address other than localhost, so always set `HTTP_TOKEN` or pass `--http-token`. Point the MCP client at `http://<host>:8080/mcp` and send `Authorization: Bearer your_secret_token`.
 
-**Docker Compose**: The repository includes a [`docker-compose.yml`](docker-compose.yml) to edit. Set the Jellyfin URL, the API key, and the token, and `TZ` to give the server your time zone, then run `docker compose up -d`. The compose file passes the token to the server in the `HTTP_TOKEN` environment variable.
-
-**stdio in Docker**: For a client that launches the server as a subprocess, override the entrypoint so it runs with no arguments:
-
-```sh
-docker run -i --rm --no-healthcheck \
-  -e JELLYFIN_URL=http://YOUR_SERVER:8096 \
-  -e JELLYFIN_API_KEY=your_api_key \
-  --entrypoint /usr/local/bin/jellyfin-mcp \
-  ghcr.io/jaredtrent/jellyfin-mcp
-```
+**Docker Compose**: The repository includes a [`docker-compose.yml`](docker-compose.yml) to edit. Set the Jellyfin URL, the API key, and the token, and `TZ` to give the server your time zone, then run `docker compose up -d`. The compose file runs the server in HTTP mode and passes the token in the `HTTP_TOKEN` environment variable.
 
 Image tags: `latest` is the newest release, a release also gets its full version, such as `2026.603.1`, and its `MAJOR.MINOR`, and `edge` is the latest build from `main`.
 

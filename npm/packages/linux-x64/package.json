@@ -1,0 +1,25 @@
+{
+  "name": "@jaredtrent/jellyfin-mcp-linux-x64",
+  "version": "2026.1217.1",
+  "description": "Linux x64 (linux/x64) binary for @jaredtrent/jellyfin-mcp",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jaredtrent/jellyfin-mcp.git",
+    "directory": "npm/packages/linux-x64"
+  }
+}

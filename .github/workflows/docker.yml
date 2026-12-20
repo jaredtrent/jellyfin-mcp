@@ -1,4 +1,4 @@
-name: Docker
+name: Docker & Release
 
 on:
   push:
@@ -11,7 +11,10 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  MCP_PUBLISHER_VERSION: v1.8.41
 
 jobs:
   test:
@@ -22,7 +25,24 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
+      - run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./...
       - run: go test ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Validate version alignment
+        run: |
+          make mcp-validate
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            expected="v$(cat npm/VERSION | tr -d '[:space:]')"
+            if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+              echo "Error: git tag ${GITHUB_REF_NAME} does not match npm/VERSION (${expected})" >&2
+              exit 1
+            fi
+            top_changelog="$(awk '/^## v/{print $2; exit}' CHANGELOG.md)"
+            if [ "${top_changelog}" != "${GITHUB_REF_NAME}" ]; then
+              echo "Error: top CHANGELOG.md heading (${top_changelog}) does not match tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+          fi
 
   docker:
     needs: test
@@ -49,7 +69,7 @@ jobs:
           if [ "${{ github.ref_type }}" = "tag" ]; then
             echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "value=$(cat npm/VERSION)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "value=$(cat npm/VERSION | tr -d '[:space:]')-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Derive image tags
@@ -83,3 +103,145 @@ jobs:
           provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  npm:
+    needs: test
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Required for npm publish --provenance
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Ensure npm supports OIDC Trusted Publishing
+        if: env.HAS_NPM_TOKEN == 'false'
+        env:
+          HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+        run: npm install -g npm@latest
+
+      - name: Build cross-platform npm binaries & smoke-test
+        run: |
+          make npm-build
+          node npm/jellyfin-mcp/bin/jellyfin-mcp.js --help >/dev/null
+
+      - name: Publish npm packages
+        run: make npm-publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  github-release:
+    needs: test
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build release archives
+        run: make dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          awk '/^## v/{n++} n==1' CHANGELOG.md | tail -n +2 > release-notes.md
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release edit "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md \
+              dist/*
+          fi
+
+  publish-mcp:
+    needs: [docker, npm]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Required for keyless GitHub OIDC auth to MCP Registry
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Wait for npm and GHCR artifacts to propagate
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          expected_mcp_name="$(jq -r '.name' server.json)"
+
+          echo "Waiting for @jaredtrent/jellyfin-mcp@${version} on npm..."
+          while true; do
+            status="$(curl -s -o /tmp/npm-meta.json -w '%{http_code}' "https://registry.npmjs.org/@jaredtrent%2Fjellyfin-mcp/${version}")"
+            if [ "$status" = "200" ]; then
+              mcp_name="$(jq -r '.mcpName // empty' /tmp/npm-meta.json)"
+              if [ "$mcp_name" != "$expected_mcp_name" ]; then
+                echo "Error: npm package mcpName '${mcp_name}' does not match '${expected_mcp_name}'" >&2
+                exit 1
+              fi
+              break
+            fi
+            sleep 10
+          done
+
+          echo "Waiting for ghcr.io/jaredtrent/jellyfin-mcp:${version} on GHCR..."
+          while true; do
+            token="$(curl -s "https://ghcr.io/token?scope=repository:jaredtrent/jellyfin-mcp:pull" | jq -r '.token // empty')"
+            if [ -n "$token" ]; then
+              gh_status="$(curl -s -o /dev/null -w '%{http_code}' \
+                -H "Authorization: Bearer $token" \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+                "https://ghcr.io/v2/jaredtrent/jellyfin-mcp/manifests/${version}")"
+              if [ "$gh_status" = "200" ]; then
+                break
+              fi
+            fi
+            sleep 10
+          done
+          echo "Both npm and GHCR artifacts are live."
+
+      - name: Authenticate & publish to MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing --retry-timeout 5m server.json

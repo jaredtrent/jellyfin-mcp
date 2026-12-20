@@ -4,7 +4,7 @@ jellyfin-mcp connects an AI assistant to your [Jellyfin](https://jellyfin.org) s
 
 It's an MCP server with 25 tools, 13 live resources, and 19 guided workflows.
 
-This package bundles a compiled linux/x64 binary for MetaMCP and other Docker-based MCP gateways, and nothing runs on Node.js. On macOS, Windows, or ARM, npm doesn't install it; use the one-command install or the binary download from the [GitHub repository](https://github.com/jaredtrent/jellyfin-mcp#2-install-jellyfin-mcp) instead.
+This package installs a compiled Go binary for your platform (macOS, Linux, or Windows on x64 and ARM64) and runs it directly. You can also install the standalone binary from the [GitHub repository](https://github.com/jaredtrent/jellyfin-mcp#2-install-jellyfin-mcp).
 
 ## Quick Start
 
@@ -28,7 +28,7 @@ Add the server to your MCP client configuration:
 Replace `JELLYFIN_URL` with your Jellyfin server address and `JELLYFIN_API_KEY` with an API key from your Jellyfin dashboard (Dashboard > Advanced > API Keys).
 
 <details>
-<summary>Claude Code on Linux x64</summary>
+<summary>Claude Code</summary>
 
 ```sh
 claude mcp add -s user jellyfin-mcp \
@@ -47,7 +47,7 @@ Add as a STDIO server in the MetaMCP dashboard using the JSON config above. Envi
 <details>
 <summary>Other MCP clients</summary>
 
-On Linux x64, any client that reads the `mcpServers` JSON format, such as Cursor, VS Code Copilot, Windsurf, and OpenCode, takes the configuration above. The client's documentation names its configuration file.
+Any client that reads the `mcpServers` JSON format, such as Claude Desktop, Cursor, Windsurf, and OpenCode, takes the configuration above. In VS Code, install from the [GitHub MCP Registry](https://github.com/mcp/jaredtrent/jellyfin-mcp) or add the same command under `servers` in `.vscode/mcp.json`.
 </details>
 
 ## Environment Variables

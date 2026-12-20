@@ -16,13 +16,15 @@ dist/
 go.work
 go.work.sum
 
-# npm package — compiled binary (built by `make build`) & registry auth
-npm/jellyfin-mcp/bin/
+# npm packages — compiled platform binaries (built by `make npm-build`) & registry auth
+npm/jellyfin-mcp/bin/jellyfin-mcp
+npm/packages/*/bin/
 .npmrc
 !.npmrc.template
 node_modules/
 *.tgz
 package.json.tmp
+server.json.tmp
 
 # Environment & secrets
 .env

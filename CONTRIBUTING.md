@@ -33,7 +33,8 @@ internal/server/                 MCP server setup, middleware, subscriptions
 internal/server/tools/           25 tools in 8 toolsets
 internal/server/resources/       13 live data resources and the reference guides in guides/
 internal/server/prompts/         19 guided workflows
-npm/                             npm package for linux/x64 distribution
+npm/                             cross-platform npm launcher and platform packages
+server.json                      MCP Registry manifest
 ```
 
 ## Run Locally
