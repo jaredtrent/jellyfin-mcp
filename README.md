@@ -295,7 +295,7 @@ Verify the connection with a read-only question, then try a task:
 
 - `"What libraries do I have?"`
 - `"Pick a thriller or sci-fi movie I haven't seen that's under two hours."`
-- `"Play the next episode of Severance on the living room TV."`
+- `"Play the next episode of (show) on the living room TV."`
 - `"Do I have any duplicate movies, or recent additions missing English subtitles?"`
 - `"Why did the stream on the living room TV just buffer?"`
 
