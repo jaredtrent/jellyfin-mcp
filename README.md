@@ -44,7 +44,7 @@ All 25 tools are enabled by default. Restrict what an AI client can see or chang
 - **Toolset scoping**: `--toolsets` and `/mcp?toolsets=...` register only the tool groups you name, dynamically stripping excluded actions from shared tools and hiding matching resources, prompts, and completions ([Toolsets](#toolsets), [Access Control Examples](#access-control-examples)).
 - **Read-only mode**: `--read-only` and `/mcp?read_only=true` expose only read-only tools and the read actions of mixed tools within your active toolsets ([Flags](#flags)).
 - **Destructive-action lock**: `--disable-destructive` refuses deletions, item removals, metadata or image edits/replacements, user/device/folder renames, restores, restarts, and admin changes while keeping additive writes ([Flags](#flags)).
-- **Write confirmation**: High-impact writes trigger an MCP form-elicitation prompt (which `confirm=true` cannot bypass), or require a two-step `CONFIRMATION REQUIRED` preview before the server's confirmation ledger accepts a matching `confirm=true` retry within 10 minutes. Server instructions also tell the model to ask before ungated additive writes, and every tool declares `ReadOnlyHint` / `DestructiveHint` annotations for client permission prompts.
+- **Write confirmation**: High-impact writes trigger an MCP form-elicitation prompt (which `confirm=true` cannot bypass; unanswered prompts expire after 10 minutes on clients older than MCP 2026-07-28), or require a two-step `CONFIRMATION REQUIRED` preview before the server's confirmation ledger accepts a matching `confirm=true` retry within 10 minutes. Server instructions also tell the model to ask before ungated additive writes, and every tool declares `ReadOnlyHint` / `DestructiveHint` annotations for client permission prompts.
 - **HTTP authentication**: `--http` refuses to bind beyond localhost unless `HTTP_TOKEN` or `--http-token` is set ([Transport](#transport)).
 
 ## Setup
@@ -229,14 +229,14 @@ Add jellyfin-mcp to `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\c
 }
 ```
 
-Append `"--toolsets", "find-media,control-playback"`, `"--read-only"`, or `"--disable-destructive"` to `"args"` to restrict access. To connect to a running `--http` instance on localhost instead, set `"url": "http://127.0.0.1:8080/mcp?toolsets=find-media"` in place of `"command"` and `"args"`.
+Append `"--toolsets", "find-media,control-playback"`, `"--read-only"`, or `"--disable-destructive"` to `"args"` to restrict access. To connect to a running tokenless `--http` instance on localhost instead, set `"url": "http://127.0.0.1:8080/mcp?toolsets=find-media"` in place of `"command"` and `"args"`.
 
 </details>
 
 <details>
 <summary><b>VS Code and GitHub Copilot</b></summary>
 
-Install from the [GitHub MCP Registry](https://github.com/mcp/jaredtrent/jellyfin-mcp) or search `@mcp jellyfin-mcp` in the Extensions view; VS Code prompts for your URL and API key on start. Registry installs enable all toolsets by default—to add `--toolsets`, `--read-only`, or `--disable-destructive`, run **MCP: Open User Configuration** (or open `.vscode/mcp.json`) afterward and append them to `"args"`.
+Search `@mcp jellyfin-mcp` in the VS Code Extensions view to install from the [MCP Registry](https://registry.modelcontextprotocol.io/); VS Code prompts for your URL and API key on start. Registry installs enable all toolsets by default—to add `--toolsets`, `--read-only`, or `--disable-destructive`, run **MCP: Open User Configuration** (or open `.vscode/mcp.json`) afterward and append them to `"args"`.
 
 To set up `.vscode/mcp.json` by hand, use `inputs` so your API key stays out of git:
 
@@ -259,7 +259,7 @@ To set up `.vscode/mcp.json` by hand, use `inputs` so your API key stays out of 
     "jellyfin-mcp": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@jaredtrent/jellyfin-mcp", "--disable-destructive"],
+      "args": ["-y", "@jaredtrent/jellyfin-mcp"],
       "env": {
         "JELLYFIN_URL": "${input:jellyfin_url}",
         "JELLYFIN_API_KEY": "${input:jellyfin_api_key}"
@@ -426,11 +426,11 @@ Pass flags to `jellyfin-mcp`, or append them as separate strings in `"args"` (or
 <details>
 <summary><b>Operations blocked by <code>--disable-destructive</code></b></summary>
 
-Additive and operational writes—creating, renaming, reordering, or sharing playlists and adding items; creating collections and adding items; marking favorites, ratings, or played state; remote playback controls; single subtitle, lyric, or image downloads and uploads; creating Live TV timers; creating users; and running library scans or non-replacing item refreshes—keep working, while jellyfin-mcp refuses:
+Additive and operational writes—creating, renaming, or sharing playlists and adding items; creating collections and adding items; marking favorites, ratings, or played state; remote playback controls; subtitle downloads and uploads, non-overwriting lyric or image downloads and uploads, and image reordering; creating Live TV timers; creating users; installing new plugins; and running library scans or non-replacing item refreshes—keep working, while jellyfin-mcp refuses:
 
-- **Media, playlists, and metadata**: Item deletions, playlist or collection deletions and item removals (`remove_items`, playlist deduplication, and unsharing), manual or provider metadata edits and replacements (`update`, `batch_update`, `apply`, `content_type`, replacing refreshes), subtitle/lyric/image deletions, played-state resets (`mark_unplayed`, `set_user_data`), and video version merges or splits
-- **Users, folders, and access**: Password or policy changes, user deletions, user/device/library-folder renames, library folder or path removals and option changes, Quick Connect authorizations, device sign-outs, and API key creation or revocation
-- **Plugins, DVR, and Jellyfin state**: Plugin disables, uninstalls, config edits, or repository removals, backup restores, stopping tasks or editing task triggers, DVR recording deletions and timer updates or cancellations, server configuration updates, and restarts or shutdowns
+- **Media, playlists, and metadata**: Item deletions, playlist or collection deletions and entry removals/reordering (`remove_items`, `move_item`, `deduplicate`, `unshare`, or setting `is_public=false`), manual or provider metadata edits and replacements (`update`, `batch_update`, `apply`, `content_type`, replacing refreshes), subtitle/lyric/image deletions, overwriting existing lyrics or occupied single-slot artwork, played-state resets (`mark_unplayed`, `set_user_data`), and video version merges or splits
+- **Users, folders, and access**: Password, policy, or user-config changes, user deletions, user/device/library-folder renames, library folder or path removals and option changes, Quick Connect authorizations, device sign-outs, and API key creation or revocation
+- **Plugins, DVR, and Jellyfin state**: Plugin disables, uninstalls, version-replacing upgrades, install cancellations, config edits, or repository changes, backup restores, stopping tasks or editing task triggers, DVR recording deletions and timer updates or cancellations, server configuration updates, and restarts or shutdowns
 
 *Tip:* If you want metadata and artwork curation **without** media file deletion or server administration, use `--toolsets find-media,manage-media` without `--disable-destructive`: `manage-media` limits `jellyfin_library_manage` to `list_folders`, `scan`, and `refresh_item` (`delete_item` requires `admin-server`), whereas `--disable-destructive` also blocks metadata edits.
 
@@ -570,7 +570,7 @@ Apply any profile in whichever format your client or deployment uses (illustrate
 
 Beyond tools, jellyfin-mcp supports these MCP protocol features:
 
-- **Structured output and annotations**: Every tool declares read-only, write, or destructive annotations (automatically updating to `ReadOnlyHint: true` on read-only projections and `DestructiveHint: false` under `--disable-destructive`). Sixteen query tools also define output schemas and return typed `structuredContent` alongside JSON text.
+- **Structured output and annotations**: Every tool declares read-only, write, or destructive annotations (automatically updating to `ReadOnlyHint: true` on read-only projections and `DestructiveHint: false` under `--disable-destructive`). Sixteen tools also define output schemas and return typed `structuredContent` alongside JSON text.
 - **Resources**: Thirteen live `jellyfin://` URIs expose server state without a tool call (registered only when their backing toolset is active), and 11 static `jellyfin://guides/*` URIs serve Jellyfin setup guides ([resources](internal/server/resources)).
 - **Resource subscriptions**: Clients can subscribe to session resources (polled every 10s) and content resources (polled every 60s), polled only while a client is subscribed. Subscriptions end on disconnect over stdio or MCP 2026-07-28+, and after 30 minutes of inactivity on older stateful HTTP sessions unless kept alive with a request such as `ping`.
 - **Prompts**: Nineteen prompt templates walk through multi-step tasks when selected in your client, filtered to those whose required tools and write permissions are enabled ([prompts](internal/server/prompts)).
