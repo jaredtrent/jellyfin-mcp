@@ -5,11 +5,13 @@
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](https://go.dev)
 [![npm](https://img.shields.io/npm/v/@jaredtrent/jellyfin-mcp)](https://www.npmjs.com/package/@jaredtrent/jellyfin-mcp)
 
-jellyfin-mcp connects an MCP client to your [Jellyfin](https://jellyfin.org) server, so you can ask about your library and manage Jellyfin in plain language. Answers come from what you actually own, whether you're deciding what to watch, keeping your library in order, or looking after the setup itself.
+**jellyfin-mcp** is an MCP server for [Jellyfin](https://jellyfin.org). It can help you use, control, manage, troubleshoot, or administer just about anything on a Jellyfin server... by using AI.
 
-Ask for anything you'd otherwise click through Jellyfin to find or do: pick a film you haven't seen for tonight, put the next episode on the living room TV, replace a mismatched poster, grab subtitles for a new download, or check why a stream keeps buffering. High-impact changes, such as deleting media or restarting Jellyfin, wait for your confirmation.
+_**MCP** ([Model Context Protocol](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro)) is an open-source standard for connecting AI applications to external systems. Jellyfin is self-hosted software for media like video or music._
 
-It works with Claude Desktop, Claude Code, VS Code, Cursor, Open WebUI, and other MCP clients, through 25 tools, 13 live resources, 11 reference guides, and 19 prompts.
+Ask for anything Jellyfin-related: get recommendations for what to watch, play or control content on a device, check and fix artwork, metadata, or subtitles, get info about usage, troubleshoot playback issues, or just keep an eye on your server to make sure it runs well. jellyfin-mcp puts safety and permissions front and center for every tool call, has been tested extensively, and is customizable to the level of access you want to grant.
+
+It should work with any MCP-compliant client, such as Claude Desktop, Claude Code, ChatGPT, Google Antigravity, VS Code, Cursor, Open WebUI, and OpenCode. jellyfin-mcp complies with the letter and the spirit of the MCP specification and works great even with lower-cost, lower-tier, and self-hosted LLMs.
 
 jellyfin-mcp is a fan project. It isn't associated with the Jellyfin project or its team.
 
